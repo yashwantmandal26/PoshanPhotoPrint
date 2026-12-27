@@ -1,5 +1,6 @@
 package com.poshan.photoprint.core.storage
 
+import androidx.core.content.edit
 import android.content.Context
 import android.content.SharedPreferences
 
@@ -23,13 +24,12 @@ object AppPreferenceManager {
     }
 
     fun setPreferredPdfPackage(context: Context, packageName: String?) {
-        getPrefs(context).edit().apply {
+        getPrefs(context).edit {
             if (packageName != null) {
                 putString(KEY_PREFERRED_PDF_PKG, packageName)
             } else {
                 remove(KEY_PREFERRED_PDF_PKG)
             }
-            apply()
         }
     }
 
@@ -39,13 +39,12 @@ object AppPreferenceManager {
     }
 
     fun setPreferredImagePackage(context: Context, packageName: String?) {
-        getPrefs(context).edit().apply {
+        getPrefs(context).edit {
             if (packageName != null) {
                 putString(KEY_PREFERRED_IMAGE_PKG, packageName)
             } else {
                 remove(KEY_PREFERRED_IMAGE_PKG)
             }
-            apply()
         }
     }
 
@@ -59,10 +58,9 @@ object AppPreferenceManager {
     }
 
     fun clearViewerPreferences(context: Context) {
-        getPrefs(context).edit().apply {
+        getPrefs(context).edit {
             remove(KEY_PREFERRED_PDF_PKG)
             remove(KEY_PREFERRED_IMAGE_PKG)
-            apply()
         }
     }
 }

@@ -1,5 +1,8 @@
 package com.poshan.photoprint.ui
 
+import androidx.core.net.toUri
+import androidx.core.graphics.createBitmap
+import androidx.core.content.edit
 import android.content.Context
 import com.poshan.photoprint.core.model.ReportOptions
 import com.poshan.photoprint.core.model.PhotoSortOrder
@@ -75,14 +78,14 @@ class PoshanViewModel : ViewModel() {
 
     fun toggleLanguage(context: Context, next: Boolean = !_uiState.value.isHindi) {
         val prefs = context.getSharedPreferences("poshan_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putBoolean("is_hindi", next).apply()
+        prefs.edit { putBoolean("is_hindi", next) }
         _uiState.update { it.copy(isHindi = next, languageChosen = true) }
     }
 
     fun toggleTheme(context: Context) {
         val next = !_uiState.value.isDarkTheme
         val prefs = context.getSharedPreferences("poshan_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putBoolean("is_dark_theme", next).apply()
+        prefs.edit { putBoolean("is_dark_theme", next) }
         _uiState.update { it.copy(isDarkTheme = next) }
     }
 
@@ -145,7 +148,7 @@ class PoshanViewModel : ViewModel() {
         val hash = MessageDigest.getInstance("SHA-256")
         DigestInputStream(requireNotNull(context.contentResolver.openInputStream(uri)), hash).use {
             val buffer = ByteArray(65536)
-            while (it.read(buffer) != -1) Unit
+            while (it.read(buffer) != -1) { /* DigestInputStream updates the hash. */ }
         }
         return android.util.Base64.encodeToString(hash.digest(), android.util.Base64.NO_WRAP).also { fingerprints[uri.toString()] = it }
     }
@@ -413,8 +416,12 @@ class PoshanViewModel : ViewModel() {
                     draftLock.withLock {
                         if (token == revision) {
                             val prefs = app.getSharedPreferences("draft", Context.MODE_PRIVATE)
-                            check(prefs.edit().putString("photos", data).putString("layout", edit.preset.name)
-                                .putString("quality", edit.quality.name).commit())
+                            // KTX edit(commit = true) discards the result. A failed draft write must stop export.
+                            val draft = prefs.edit()
+                            draft.putString("photos", data)
+                            draft.putString("layout", edit.preset.name)
+                            draft.putString("quality", edit.quality.name)
+                            check(draft.commit()) { "Draft write failed" }
                         }
                     }
                     data
@@ -575,7 +582,7 @@ class PoshanViewModel : ViewModel() {
                         val dateDisplay = if (obj.has("dateDisplay")) obj.getString("dateDisplay") else PhotoItem.formatDateDisplay(dateMillis)
 
                         var finalUriStr = uriStr
-                        val parsedUri = Uri.parse(uriStr)
+                        val parsedUri = uriStr.toUri()
                         if (!canReadUri(appContext, parsedUri)) {
                             // Check if photo was already extracted or saved under filesDir
                             val candidate = File(photosDir, "${id}.jpg")
@@ -654,7 +661,7 @@ class PoshanViewModel : ViewModel() {
                                     if (!sheetsOnly && missing.none { it / pageSize == index }) continue
                                     try {
                                         renderer.openPage(index).use { sheet ->
-                                            val bitmap = Bitmap.createBitmap(2024, 2863, Bitmap.Config.ARGB_8888)
+                                            val bitmap = createBitmap(2024, 2863)
                                             try {
                                                 bitmap.eraseColor(android.graphics.Color.WHITE)
                                                 sheet.render(bitmap, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
@@ -672,10 +679,14 @@ class PoshanViewModel : ViewModel() {
                 }
                 if (loadedPhotos.isEmpty() || loadedPhotos.take(pageSize).any { !canReadUri(appContext, it.uri) }) {
                     backup.imagePath?.let { path ->
-                        runCatching {
+                        try {
                             BitmapFactory.decodeFile(path)?.let { cover ->
                                 try { recover(0, cover) } finally { cover.recycle() }
                             }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            android.util.Log.w("Poshan", "Could not restore report cover", e)
                         }
                     }
                 }
@@ -744,7 +755,7 @@ class PoshanViewModel : ViewModel() {
                         val arr = JSONArray(requireNotNull(raw))
                         for (index in 0 until arr.length()) {
                             val item = arr.getJSONObject(index)
-                            Uri.parse(item.getString("uri")).path?.let { kept.add(it) }
+                            item.getString("uri").toUri().path?.let { kept.add(it) }
                             kept.add(File(app.filesDir, "report_photos/${item.getString("id")}.jpg").path)
                         }
                     }

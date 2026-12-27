@@ -9,6 +9,3 @@
 
 # Keep Model Classes
 -keep class com.poshan.photoprint.core.model.** { *; }
-
-# AndroidX / Compose
--dontwarn androidx.**

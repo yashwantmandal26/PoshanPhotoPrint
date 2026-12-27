@@ -1,10 +1,10 @@
 package com.poshan.photoprint
 
+import androidx.core.net.toUri
 import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.compose.foundation.layout.*
@@ -236,7 +236,7 @@ fun UpdatePrompt(hi: Boolean) {
                             }
                         }
                         Step.PERMISSION -> if (Build.VERSION.SDK_INT >= 26) context.startActivity(
-                            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + context.packageName)))
+                            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, ("package:" + context.packageName).toUri()))
                         else -> model.download(next)
                     }
                 } catch (_: Exception) { model.step = Step.FAILED }

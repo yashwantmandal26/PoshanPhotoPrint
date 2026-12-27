@@ -1,5 +1,6 @@
 package com.poshan.photoprint.ui.screens
 
+import androidx.core.net.toUri
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.runtime.key
 import androidx.compose.foundation.layout.widthIn
@@ -335,15 +336,13 @@ fun A4PreviewScreen(
     var savedPages by rememberSaveable { mutableIntStateOf(0) }
     var imageUri by rememberSaveable { mutableStateOf<String?>(null) }
     var pdfPath by rememberSaveable { mutableStateOf<String?>(null) }
-    var matchingPdf by rememberSaveable { mutableStateOf<String?>(null) }
-    fun savePdf(file: File, askToOpen: Boolean) {
+    fun savePdf(file: File) {
         if (savingPdf) return
         savingPdf = true
         scope.launch {
             try {
                 withContext(Dispatchers.IO) { checkNotNull(ExportHelper.savePdfToPublicDownloads(context, file)) }
-                if (askToOpen) pdfPath = file.path
-                else Toast.makeText(context, if (isHindi) "PDF भी डाउनलोड में सहेजी गई" else "PDF saved to Downloads", Toast.LENGTH_LONG).show()
+                pdfPath = file.path
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (_: Exception) {
                 Toast.makeText(context, if (isHindi) "PDF नहीं सहेजी गई। खाली जगह जाँचें।" else "Could not save PDF. Check free space.", Toast.LENGTH_LONG).show()
@@ -353,7 +352,7 @@ fun A4PreviewScreen(
     fun saveOutput(pdf: Boolean) {
         val file = uiState.generatedPdfFile
         if (pdf) {
-            if (file != null) savePdf(file, true)
+            if (file != null) savePdf(file)
             return
         }
         if (savingImages) return
@@ -367,7 +366,6 @@ fun A4PreviewScreen(
                     if (first == null) first = saved
                     savedPages = count
                 }
-                matchingPdf = file?.path
                 imageUri = first?.toString()
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (_: Exception) {
@@ -384,14 +382,10 @@ fun A4PreviewScreen(
             } else if (isHindi) "इमेज खोलें?" else "Open the image?") },
             confirmButton = { Button({
                 imageUri = null
-                ExportHelper.openSavedImage(context, Uri.parse(uri))
-            }) { Text(if (isHindi) "हाँ, खोलें" else "Open image") } },
-            dismissButton = { TextButton({
-                imageUri = null
-                matchingPdf?.let { savePdf(File(it), false) }
-            }) {
-                Text(if (matchingPdf == null) (if (isHindi) "बंद करें" else "Close")
-                    else if (isHindi) "नहीं, PDF भी सहेजें" else "No, also save PDF")
+                ExportHelper.openSavedImage(context, uri.toUri())
+            }) { Text(if (isHindi) "इमेज खोलें" else "Open image") } },
+            dismissButton = { TextButton({ imageUri = null }) {
+                Text(if (isHindi) "नहीं खोलें" else "Don’t open")
             } })
     }
     pdfPath?.let { path ->

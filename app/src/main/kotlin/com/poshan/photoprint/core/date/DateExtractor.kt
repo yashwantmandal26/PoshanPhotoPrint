@@ -1,7 +1,9 @@
 package com.poshan.photoprint.core.date
 
+import androidx.core.graphics.createBitmap
 import android.content.Context
 import android.graphics.Bitmap
+import androidx.core.graphics.scale
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.graphics.Canvas
@@ -279,6 +281,22 @@ object DateExtractor {
         return parseDateAndTimeFromText(result.text)
     }
 
+    // Independent of ML Kit. Bound the additional pixel buffer on large photos.
+    private fun readNumericStamp(band: Bitmap): Long? {
+        val ratio = minOf(1f, 1200f / band.width, 900f / band.height)
+        val w = (band.width * ratio).toInt().coerceAtLeast(1)
+        val h = (band.height * ratio).toInt().coerceAtLeast(1)
+        val sample = band.scale(w, h)
+        val pixels = IntArray(w * h)
+        try {
+            sample.getPixels(pixels, 0, w, 0, 0, w, h)
+        } finally {
+            if (sample !== band) sample.recycle()
+        }
+        val stamp = StampDigits.read(pixels, w, h) ?: return null
+        return parseDateAndTimeFromText(stamp)
+    }
+
     private enum class StampBand { TOP, MIDDLE, BOTTOM }
 
     // Decode only the stamp region so tiny lettering survives large camera images.
@@ -314,7 +332,17 @@ object DateExtractor {
         } finally { raw.recycle() }
         try {
             if (band.width < 32 || band.height < 32) return null
-            recognizeDate(band)?.let { return it }
+            val detected = try {
+                recognizeDate(band)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } catch (_: LinkageError) {
+                null
+            }
+            detected?.let { return it }
+            if (position == StampBand.BOTTOM) readNumericStamp(band)?.let { return it }
             // Retry white-on-dark and dark-on-light stamps without stretching glyphs.
             for (invert in listOf(true, false)) {
                 coroutineContext.ensureActive()
@@ -322,7 +350,7 @@ object DateExtractor {
                 val w = (band.width * scale).toInt()
                 val h = (band.height * scale).toInt()
                 if (minOf(w, h) < 32) continue
-                val enhanced = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val enhanced = createBitmap(w, h)
                 try {
                     val k = if (invert) -1.65f else 1.8f
                     val bias = 128f * (1f - k)

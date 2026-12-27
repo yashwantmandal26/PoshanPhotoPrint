@@ -1,5 +1,7 @@
 package com.poshan.photoprint.core.generator
 
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
 import android.content.Context
 import com.poshan.photoprint.core.model.ReportOptions
 import kotlinx.coroutines.ensureActive
@@ -54,7 +56,7 @@ object A4PdfGenerator {
     private suspend fun renderPage(context: Context, photos: List<PhotoItem>, i: Int,
         pageCount: Int, options: ReportOptions, preset: LayoutPreset, width: Int, ratio: Float): Bitmap {
         val height = (width * ratio).roundToInt()
-        val page = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val page = createBitmap(width, height)
         try {
             val canvas = Canvas(page)
             canvas.drawColor(Color.WHITE)
@@ -141,7 +143,7 @@ object A4PdfGenerator {
                 val ratio = kotlin.math.sqrt(budget.toDouble() / bytes.size()).coerceIn(.45, .94)
                 val width = (scaled.width * ratio).roundToInt().coerceAtLeast(720)
                 if (scaled !== page) scaled.recycle()
-                scaled = Bitmap.createScaledBitmap(page, width,
+                scaled = page.scale(width,
                     (width * page.height.toFloat() / page.width).roundToInt(), true)
             }
         } finally {
