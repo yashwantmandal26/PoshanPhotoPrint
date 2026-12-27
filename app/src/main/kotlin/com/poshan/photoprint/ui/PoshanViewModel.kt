@@ -103,6 +103,8 @@ class PoshanViewModel : ViewModel() {
     private val redo = ArrayDeque<Edit>()
     private var previous: Edit? = null
     private var session = UUID.randomUUID().toString()
+    // File references only. Keep recently rendered layouts for instant switching.
+    private val rendered = LinkedHashMap<Edit, ReportRecord>(6, .75f, true)
     private var render: Job? = null
     private val renderLock = Mutex()
     private val draftLock = Mutex()
@@ -111,6 +113,7 @@ class PoshanViewModel : ViewModel() {
     private fun newSession() {
         session = UUID.randomUUID().toString()
         undo.clear()
+        rendered.clear()
         redo.clear()
         previous = null
     }
@@ -418,23 +421,35 @@ class PoshanViewModel : ViewModel() {
                 }
                 _uiState.update { it.copy(draft = null) }
                 if (edit.photos.isEmpty()) return@launch
-                val existing = state.savedReports.firstOrNull { it.id == id && it.photosJson == json }
-                if (existing != null) {
-                    val pdf = File(existing.pdfPath)
-                    val img = existing.imagePath?.let { File(it) }
-                    if (img != null && pdf.length() > 0 && img.length() > 0) {
+                val cached = rendered[edit] ?: state.savedReports.firstOrNull { it.id == id && it.photosJson == json }
+                if (cached != null && cached.imagePath != null) {
+                    val pdf = File(cached.pdfPath)
+                    val img = File(cached.imagePath)
+                    val reports = renderLock.withLock {
+                        withContext(Dispatchers.IO) {
+                            if (pdf.length() == 0L || img.length() == 0L) return@withContext null
+                            val db = ReportDatabase.getInstance(app)
+                            if (token != revision) return@withContext null
+                            db.saveReport(cached.copy(photosJson = json))
+                            db.getAllReports()
+                        }
+                    }
+                    if (reports != null && token == revision) {
+                        rendered[edit] = cached
                         _uiState.update { it.copy(generatedPdfFile = pdf, generatedImageFile = img,
-                            isExporting = false, progress = "${(pdf.length()+999)/1000} KB") }
+                            savedReports = reports, isExporting = false, progress = "${(pdf.length()+999)/1000} KB") }
                         onComplete?.invoke(pdf, img)
                         return@launch
                     }
                 }
-                delay(450)
+                // Let quick taps settle without delaying the interactive preview.
+                delay(100)
                 renderLock.withLock {
                     val now = System.currentTimeMillis()
+                    val fileId = "$now-$token"
                     val dir = File(app.filesDir, "reports").apply { mkdirs() }
-                    val pdf = File(dir, "Poshan_Report_$now.pdf")
-                    val img = File(dir, "Poshan_Report_$now.jpg")
+                    val pdf = File(dir, "Poshan_Report_$fileId.pdf")
+                    val img = File(dir, "Poshan_Report_$fileId.jpg")
                     val reports = withContext(Dispatchers.IO) {
                         A4PdfGenerator.generatePdf(app, edit.photos, pdf, quality = edit.quality,
                             preset = edit.preset, options = edit.options, cover = img) { page, total ->
@@ -448,6 +463,8 @@ class PoshanViewModel : ViewModel() {
                         db.getAllReports()
                     }
                     if (token == revision) {
+                        reports.firstOrNull { it.id == id }?.let { rendered[edit] = it }
+                        while (rendered.size > 5) rendered.remove(rendered.keys.first())
                         _uiState.update { it.copy(generatedPdfFile = pdf, generatedImageFile = img,
                             savedReports = reports, isExporting = false, progress = "${(pdf.length()+999)/1000} KB") }
                         onComplete?.invoke(pdf, img)

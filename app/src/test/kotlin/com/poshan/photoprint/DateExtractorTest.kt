@@ -139,4 +139,31 @@ class DateExtractorTest {
         assertEquals(null, DateExtractor.parseDateAndTimeFromText("31/02/2026 11:29 AM"))
         assertEquals(null, DateExtractor.parseDateAndTimeFromText("Lat 24.979 Long 87.772 GMT +05:30"))
     }
+
+    @Test fun noisyAndSmallStamps() {
+        val expected = DateExtractor.parseDateAndTimeFromText("07/12/2026 11:29 AM")!!
+        listOf("O7/l2/2O26 11:29 AM", "०७ दिसंबर २०२६ ११:२९ AM", "07–12–20 26 11 : 29 AM",
+            "2026-12-07\n11:29 AM", "Dec 7th, 2026 11:29 AM", "07 12 2026 11:29 AM",
+            "07/12/\n2026 11:29 AM", "7 Dec. 2026 11:29 AM").forEach {
+            assertEquals(it, expected, DateExtractor.parseDateAndTimeFromText(it))
+        }
+    }
+
+    @Test fun preferStampedDateAndRejectAmbiguity() {
+        assertEquals(DateExtractor.parseDateAndTimeFromText("07/12/2026 11:29 AM")!!,
+            DateExtractor.parseDateAndTimeFromText("01/01/2024\nMonday 07/12/2026 11:29 AM GMT +05:30"))
+        assertEquals(null, DateExtractor.parseDateAndTimeFromText("12/06/2026\n13/06/2026"))
+        assertEquals(null, DateExtractor.parseDateAndTimeFromText("29/02/2025 10:10 AM"))
+        assertEquals(DateExtractor.parseDateAndTimeFromText("25/12/2026")!!,
+            DateExtractor.parseDateAndTimeFromText("12/25/2026"))
+        assertEquals(DateExtractor.parseDateAndTimeFromText("2026-04-03")!!,
+            DateExtractor.parseDateAndTimeFromText("03/04/2026"))
+    }
+
+    @Test fun shortYearIsNotJoinedToHour() {
+        assertEquals(DateExtractor.parseDateAndTimeFromText("01/05/2020 13:40")!!,
+            DateExtractor.parseDateAndTimeFromText("01/05/20 01:40Pm"))
+        assertEquals(DateExtractor.parseDateAndTimeFromText("07/03/2026 12:00 PM")!!,
+            DateExtractor.parseDateAndTimeFromText("07/03/2026 12:00PM GMT+05:30"))
+    }
 }

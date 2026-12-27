@@ -176,14 +176,18 @@ object ExportHelper {
             val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             val itemUri = resolver.insert(collection, contentValues) ?: return null
 
-            resolver.openOutputStream(itemUri)?.use { out ->
-                FileInputStream(pdfFile).use { it.copyTo(out) }
+            try {
+                checkNotNull(resolver.openOutputStream(itemUri)).use { out ->
+                    pdfFile.inputStream().use { check(it.copyTo(out) == pdfFile.length()) }
+                }
+                contentValues.clear()
+                contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                check(resolver.update(itemUri, contentValues, null, null) == 1)
+                return itemUri
+            } catch (e: Exception) {
+                resolver.delete(itemUri, null, null)
+                throw e
             }
-
-            contentValues.clear()
-            contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(itemUri, contentValues, null, null)
-            return itemUri
         } else {
             val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             val subDir = File(downloadsDir, "PoshanReports").apply { mkdirs() }
@@ -262,8 +266,10 @@ object ExportHelper {
             val preferredPkg = AppPreferenceManager.getPreferredPdfPackage(context)
             if (preferredPkg != null) {
                 intent.setPackage(preferredPkg)
-                context.startActivity(intent)
-                return
+                try {
+                    context.startActivity(intent)
+                    return
+                } catch (_: android.content.ActivityNotFoundException) { intent.setPackage(null) }
             }
 
             // First time: prompt with chooser and automatically remember the user's choice
@@ -294,11 +300,20 @@ object ExportHelper {
     fun openImage(context: Context, imageFile: File) {
         if (!imageFile.exists()) return
         try {
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                imageFile
-            )
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", imageFile)
+            openSavedImage(context, uri)
+        } catch (_: Exception) {
+            Toast.makeText(context, label(context, "फोटो नहीं खुली", "Unable to open image"), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun openSavedImage(context: Context, saved: Uri) {
+        try {
+            if (saved.scheme == "file") {
+                openImage(context, File(checkNotNull(saved.path)))
+                return
+            }
+            val uri = saved
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "image/jpeg")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -309,8 +324,10 @@ object ExportHelper {
             val preferredPkg = AppPreferenceManager.getPreferredImagePackage(context)
             if (preferredPkg != null) {
                 intent.setPackage(preferredPkg)
-                context.startActivity(intent)
-                return
+                try {
+                    context.startActivity(intent)
+                    return
+                } catch (_: android.content.ActivityNotFoundException) { intent.setPackage(null) }
             }
 
             // First time: prompt with chooser and automatically remember the user's choice

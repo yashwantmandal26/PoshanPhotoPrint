@@ -45,7 +45,6 @@ fun ReportSettings(hi: Boolean, initial: ReportOptions, mode: ExportQuality, pre
     var count by rememberSaveable { mutableIntStateOf(initial.perPage) }
     var quality by rememberSaveable { mutableStateOf(mode) }
     var sort by rememberSaveable { mutableStateOf(initial.sortOrder) }
-    var layout by rememberSaveable { mutableStateOf(preset) }
     var expanded by rememberSaveable { mutableStateOf(false) }
     var title by rememberSaveable { mutableStateOf(initial.title) }
     var centre by rememberSaveable { mutableStateOf(initial.centre) }
@@ -78,19 +77,6 @@ fun ReportSettings(hi: Boolean, initial: ReportOptions, mode: ExportQuality, pre
                     if (hi) "पूरी PDF और हर इमेज 2 MB तक।" else "Up to 2 MB for the PDF and each image."
                 } else if (hi) "300 DPI प्रिंट। फ़ाइल बड़ी हो सकती है।" else "300 DPI print. Files may be large.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Heading(if (hi) "पेज पर फोटो की जगह" else "Photo layout")
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    LayoutPreset.entries.forEach { item ->
-                        val label = when (item) {
-                            LayoutPreset.JUSTIFIED -> if (hi) "ग्रिड" else "Grid"
-                            LayoutPreset.COMPACT -> if (hi) "पास-पास" else "Compact"
-                            LayoutPreset.LEFT -> if (hi) "बाएँ" else "Left"
-                            LayoutPreset.CENTER -> if (hi) "बीच में" else "Centre"
-                            LayoutPreset.RIGHT -> if (hi) "दाएँ" else "Right"
-                        }
-                        Choice(layout == item, label) { layout = item }
-                    }
-                }
                 HorizontalDivider()
                 TextButton({ expanded = !expanded }, Modifier.fillMaxWidth()) {
                     Text(if (hi) "रिपोर्ट का नाम और विवरण" else "Report name and details", Modifier.weight(1f), fontSize = 17.sp)
@@ -110,7 +96,7 @@ fun ReportSettings(hi: Boolean, initial: ReportOptions, mode: ExportQuality, pre
             Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(dismiss, Modifier.weight(1f).heightIn(min = 48.dp)) { Text(if (hi) "रद्द करें" else "Cancel") }
                 Button({ save(initial.copy(title = title.trim(), centre = centre.trim(), code = code.trim(),
-                    worker = worker.trim(), month = month.trim(), perPage = count, sortOrder = sort), quality, layout) },
+                    worker = worker.trim(), month = month.trim(), perPage = count, sortOrder = sort), quality, preset) },
                     Modifier.weight(1f).heightIn(min = 48.dp)) { Text(if (hi) "लागू करें" else "Apply", fontSize = 17.sp) }
             }
         }
@@ -163,6 +149,45 @@ fun PhotoActions(hi: Boolean, photo: PhotoItem, number: Int, canSwap: Boolean, d
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             Icon(icon, null)
             Text(label, fontSize = 17.sp)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun LayoutPill(hi: Boolean, current: LayoutPreset, count: Int, choose: (LayoutPreset, Int) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    fun label(item: LayoutPreset) = when (item) {
+        LayoutPreset.JUSTIFIED -> if (hi) "ग्रिड" else "Grid"
+        LayoutPreset.COMPACT -> if (hi) "पास-पास" else "Compact"
+        LayoutPreset.LEFT -> if (hi) "बाएँ" else "Left"
+        LayoutPreset.CENTER -> if (hi) "बीच में" else "Centre"
+        LayoutPreset.RIGHT -> if (hi) "दाएँ" else "Right"
+    }
+    Box {
+        FilledTonalButton({ expanded = true }, contentPadding = PaddingValues(horizontal = 9.dp)) {
+            Icon(Icons.Default.GridView, if (hi) "लेआउट चुनें" else "Choose layout", Modifier.size(18.dp))
+            Text(" " + label(current) + " · $count", fontSize = 14.sp, maxLines = 1)
+            Icon(Icons.Default.ExpandMore, null, Modifier.size(18.dp))
+        }
+        DropdownMenu(expanded, { expanded = false }, modifier = Modifier.width(302.dp),
+            shape = RoundedCornerShape(22.dp)) {
+            Column(Modifier.width(302.dp).padding(12.dp)) {
+                PageChoices(hi, count) {
+                    expanded = false
+                    choose(current, it)
+                }
+                HorizontalDivider(Modifier.padding(vertical = 10.dp))
+                Heading(if (hi) "फोटो की जगह" else "Photo layout")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    LayoutPreset.entries.forEach { item ->
+                        Choice(current == item, label(item)) {
+                            expanded = false
+                            choose(item, count)
+                        }
+                    }
+                }
+            }
         }
     }
 }

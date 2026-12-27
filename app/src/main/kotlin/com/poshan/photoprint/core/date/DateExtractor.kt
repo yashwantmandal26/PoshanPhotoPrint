@@ -14,14 +14,16 @@ import androidx.exifinterface.media.ExifInterface
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
-import com.poshan.photoprint.core.crop.SmartCropDetector
+import android.graphics.BitmapRegionDecoder
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.coroutineContext
 import com.poshan.photoprint.core.model.DateSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
-import java.util.Date
 import java.util.Locale
 import java.util.regex.Pattern
 import kotlin.coroutines.resume
@@ -39,8 +41,8 @@ object DateExtractor {
 
     private const val TAG = "DateExtractor"
 
-    private val EXIF_DATE_FORMAT = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US)
-    private val EXIF_GPS_DATE_FORMAT = SimpleDateFormat("yyyy:MM:dd", Locale.US)
+    private val EXIF_DATE_FORMAT get() = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).apply { isLenient = false }
+    private val EXIF_GPS_DATE_FORMAT get() = SimpleDateFormat("yyyy:MM:dd", Locale.US).apply { isLenient = false }
 
     // Regex for file names like IMG_20261005_104200.jpg or 20261005_104200.jpg
     private val FILE_NAME_PATTERN_FULL = Pattern.compile(
@@ -52,7 +54,7 @@ object DateExtractor {
 
     // 1. Standard dd/MM/yyyy or dd-MM-yyyy or dd.MM.yyyy (supports 4-digit or 2-digit year, optional spaces)
     private val OCR_DATE_DMY = Pattern.compile(
-        "\\b([0-3]?\\d)\\s*[/.-]\\s*([0-1]?\\d)\\s*[/.-]\\s*((?:19|20|21)\\d{2}|\\d{2})\\b"
+        "\\b([0-3]?\\d)\\s*[/.-]\\s*([0-3]?\\d)\\s*[/.-]\\s*((?:19|20|21)\\d{2}|\\d{2})\\b"
     )
     // 2. yyyy/MM/dd or yyyy-MM-dd
     private val OCR_DATE_YMD = Pattern.compile(
@@ -71,7 +73,7 @@ object DateExtractor {
 
     // Time pattern: 12-hour (10:55 AM, 10:55:23 AM) and 24-hour (14:35, 14:35:10)
     private val OCR_TIME_PATTERN = Pattern.compile(
-        "\\b([0-2]?\\d):([0-5]\\d)(?::([0-5]\\d))?\\s*(AM|PM|am|pm)?\\b"
+        "(?i)\\b([01]?\\d|2[0-3]):([0-5]\\d)(?::([0-5]\\d))?\\s*(AM|PM)?\\b"
     )
 
     private val MONTH_MAP = mapOf(
@@ -127,32 +129,23 @@ object DateExtractor {
             Log.w(TAG, "Failed to decode bounds: ${e.message}")
         }
 
-        // TIER 1: Unconditional OCR on the photo's visual stamped GPS watermark!
-        // In Anganwadi reporting, the stamped watermark is the official proof of the event.
-        if (width > 0 && height > 0) {
-            try {
-                val ocrDate = runOcrOnBottomBanner(context, uri, width, height, rotation)
-                if (ocrDate != null) {
-                    detectedDate = ocrDate
-                    source = DateSource.OCR
-                    Log.i(TAG, "Tier 1 OCR matched from bottom banner: $ocrDate (${Date(ocrDate)})")
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Bottom banner OCR error: ${e.message}")
-            }
-
-            // Fallback: If bottom crop missed it (e.g. watermark placed at top or center), scan full image
-            if (detectedDate == null) {
+        // Read the printed stamp before metadata. Stop after the first reliable pass.
+        if (width >= 32 && height >= 32) {
+            for (pass in 0..3) {
+                coroutineContext.ensureActive()
                 try {
-                    val ocrFullDate = runOcrOnFullPhoto(context, uri, rotation, maxOf(width, height))
-                    if (ocrFullDate != null) {
-                        detectedDate = ocrFullDate
-                        source = DateSource.OCR
-                        Log.i(TAG, "Tier 1 OCR matched from full photo: $ocrFullDate (${Date(ocrFullDate)})")
+                    detectedDate = when (pass) {
+                        0 -> readBand(context, uri, rotation, StampBand.BOTTOM)
+                        1 -> runOcrOnFullPhoto(context, uri, rotation, maxOf(width, height))
+                        2 -> readBand(context, uri, rotation, StampBand.TOP)
+                        else -> readBand(context, uri, rotation, StampBand.MIDDLE)
                     }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Full photo OCR error: ${e.message}")
-                }
+                    if (detectedDate != null) {
+                        source = DateSource.OCR
+                        break
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { Log.w(TAG, "Stamp pass $pass unavailable", e) }
             }
         }
 
@@ -168,7 +161,6 @@ object DateExtractor {
                         if (parsed != null && Calendar.getInstance().apply { time = parsed }.get(Calendar.YEAR) in 1900..2199) {
                             detectedDate = parsed.time
                             source = DateSource.EXIF
-                            Log.i(TAG, "Tier 2 EXIF TAG_DATETIME_ORIGINAL matched: ${parsed.time} (${Date(parsed.time)})")
                         }
                     }
                 }
@@ -178,12 +170,11 @@ object DateExtractor {
         }
 
         // TIER 3: File Name Regex (e.g. IMG_20260316_105600.jpg, WhatsApp Image 2026-03-16...)
-        if (detectedDate == null && !fileName.isNullOrBlank()) {
+        if (detectedDate == null && !fileName.isNullOrBlank() && !isScreenshotOrForwarded(fileName)) {
             val fileDate = parseDateFromFileName(fileName)
             if (fileDate != null) {
                 detectedDate = fileDate
                 source = DateSource.FILE_NAME
-                Log.i(TAG, "Tier 3 File name pattern matched: $fileDate (${Date(fileDate)})")
             }
         }
 
@@ -207,7 +198,6 @@ object DateExtractor {
                             }
                             detectedDate = cal.timeInMillis
                             source = DateSource.EXIF
-                            Log.i(TAG, "Tier 4 EXIF GPS datestamp matched: ${cal.timeInMillis}")
                         }
                     }
                 }
@@ -227,7 +217,6 @@ object DateExtractor {
                         if (parsed != null && Calendar.getInstance().apply { time = parsed }.get(Calendar.YEAR) in 1900..2199) {
                             detectedDate = parsed.time
                             source = DateSource.EXIF
-                            Log.i(TAG, "Tier 5 EXIF TAG_DATETIME matched: ${parsed.time}")
                         }
                     }
                 }
@@ -285,49 +274,72 @@ object DateExtractor {
             recognizer.process(InputImage.fromBitmap(bitmap, 0))
                 .addOnSuccessListener { if (cont.isActive) cont.resume(it) }
                 .addOnFailureListener { if (cont.isActive) cont.resumeWithException(it) }
+                .addOnCanceledListener { if (cont.isActive) cont.resumeWithException(IllegalStateException("OCR task cancelled")) }
         }
         return parseDateAndTimeFromText(result.text)
     }
 
-    // GPS Map Camera uses small white lettering over a translucent dark strip.
-    private suspend fun recognizeLightStamp(banner: Bitmap): Long? {
-        val width = banner.width.coerceIn(1600, 2400)
-        val height = (banner.height.toFloat() * width / banner.width).toInt().coerceIn(32, 1600)
-        val enhanced = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        try {
-            val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
-                colorFilter = ColorMatrixColorFilter(floatArrayOf(
-                    -.45f, -.9f, -.15f, 0f, 320f,
-                    -.45f, -.9f, -.15f, 0f, 320f,
-                    -.45f, -.9f, -.15f, 0f, 320f,
-                    0f, 0f, 0f, 1f, 0f
-                ))
-            }
-            Canvas(enhanced).drawBitmap(banner, null, Rect(0, 0, width, height), paint)
-            return recognizeDate(enhanced)
-        } finally {
-            enhanced.recycle()
-        }
-    }
+    private enum class StampBand { TOP, MIDDLE, BOTTOM }
 
-    private suspend fun runOcrOnBottomBanner(
-        context: Context,
-        uri: Uri,
-        fullWidth: Int,
-        fullHeight: Int,
-        rotation: Int
-    ): Long? {
-        return try {
-            val croppedBitmap = loadBottomCrop(context, uri, fullWidth, fullHeight, rotation) ?: return null
+    // Decode only the stamp region so tiny lettering survives large camera images.
+    @Suppress("DEPRECATION")
+    private suspend fun readBand(context: Context, uri: Uri, rotation: Int, position: StampBand): Long? {
+        val raw = context.contentResolver.openInputStream(uri)?.use { input ->
+            val decoder = BitmapRegionDecoder.newInstance(input, false) ?: return null
             try {
-                recognizeDate(croppedBitmap) ?: recognizeLightStamp(croppedBitmap)
-            } finally {
-                croppedBitmap.recycle()
+                val w = decoder.width
+                val h = decoder.height
+                val sideways = rotation == 90 || rotation == 270
+                val length = if (sideways) w else h
+                val span = (length * .40f).toInt().coerceIn(32, length)
+                val reversed = rotation == 180 || rotation == 270
+                val start = when (position) {
+                    StampBand.BOTTOM -> if (reversed) 0 else length - span
+                    StampBand.TOP -> if (reversed) length - span else 0
+                    StampBand.MIDDLE -> (length - span) / 2
+                }
+                val rect = if (sideways) Rect(start, 0, start + span, h) else Rect(0, start, w, start + span)
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = 1
+                    while (maxOf(rect.width(), rect.height()) / inSampleSize > 3600 ||
+                        rect.width().toLong() * rect.height() / inSampleSize / inSampleSize > 4200000)
+                        inSampleSize *= 2
+                }
+                decoder.decodeRegion(rect, opts)
+            } finally { decoder.recycle() }
+        } ?: return null
+        val band = if (rotation == 0) raw else try {
+            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height,
+                Matrix().apply { postRotate(rotation.toFloat()) }, true)
+        } finally { raw.recycle() }
+        try {
+            if (band.width < 32 || band.height < 32) return null
+            recognizeDate(band)?.let { return it }
+            // Retry white-on-dark and dark-on-light stamps without stretching glyphs.
+            for (invert in listOf(true, false)) {
+                coroutineContext.ensureActive()
+                val scale = minOf((2200f / band.width).coerceIn(1f, 4f), 2600f / band.width, 1500f / band.height)
+                val w = (band.width * scale).toInt()
+                val h = (band.height * scale).toInt()
+                if (minOf(w, h) < 32) continue
+                val enhanced = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                try {
+                    val k = if (invert) -1.65f else 1.8f
+                    val bias = 128f * (1f - k)
+                    val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                        colorFilter = ColorMatrixColorFilter(floatArrayOf(
+                            .3f*k, .59f*k, .11f*k, 0f, bias,
+                            .3f*k, .59f*k, .11f*k, 0f, bias,
+                            .3f*k, .59f*k, .11f*k, 0f, bias,
+                            0f, 0f, 0f, 1f, 0f
+                        ))
+                    }
+                    Canvas(enhanced).drawBitmap(band, null, Rect(0, 0, w, h), paint)
+                    recognizeDate(enhanced)?.let { return it }
+                } finally { enhanced.recycle() }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "runOcrOnBottomBanner failed: ${e.message}")
-            null
-        }
+            return null
+        } finally { band.recycle() }
     }
 
     private suspend fun runOcrOnFullPhoto(
@@ -359,43 +371,67 @@ object DateExtractor {
             } finally {
                 orientedBitmap.recycle()
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
             Log.e(TAG, "runOcrOnFullPhoto failed: ${e.message}")
             null
         }
     }
 
-    /**
-     * Extracts full date and exact time (HH:mm:ss) from OCR recognized text.
-     * Uses line-by-line analysis first to keep date and time pairs together.
-     */
-    fun parseDateAndTimeFromText(text: String): Long? {
-        val normalized = normalizeHindiDigits(text)
-            .replace('／', '/').replace('⁄', '/').replace('：', ':')
-            .replace(Regex("""(?<=[0-9/.-])[Oo](?=[0-9/.-])|[Oo](?=\d[/.-])"""), "0")
-            .replace(Regex("""(?<=[0-9/.-])[Il](?=[0-9/.-])|[Il](?=\d[/.-])"""), "1")
-            .replace(Regex("""(?<=\d{4})(?=\d{1,2}:\d{2})"""), " ")
-        val lines = normalized.lines()
-        for ((index, line) in lines.withIndex()) {
-            if (OCR_TIME_PATTERN.matcher(line).find()) extractFromSingleLine(line)?.let { return it }
-            val next = lines.getOrNull(index + 1)?.trim() ?: continue
-            if (OCR_TIME_PATTERN.matcher(next).lookingAt() && extractFromSingleLine(line) != null) {
-                extractFromSingleLine("$line $next")?.let { return it }
-            }
-        }
-        // Line-by-line first: if a single line contains both a date and a time (standard GPS Camera banner format),
-        // extract both from that exact line!
-        for (line in lines) {
-            val trimmed = line.trim()
-            if (trimmed.length < 8) continue
-            val singleLineResult = extractFromSingleLine(trimmed)
-            if (singleLineResult != null) {
-                return singleLineResult
-            }
-        }
+    private val weekdays = Regex("""(?i)\b(mon(day)?|tue(sday)?|wed(nesday)?|thu(rsday)?|fri(day)?|sat(urday)?|sun(day)?)\b|वार|शनिवार""")
+    private val stampWords = Regex("""(?i)\b(gmt|utc|captured|timestamp|gps|date)\b|तारीख""")
+    private val hindiMonths = listOf("जनवरी", "फरवरी", "मार्च", "अप्रैल", "मई", "जून",
+        "जुलाई", "अगस्त", "सितंबर", "अक्टूबर", "नवंबर", "दिसंबर")
+    private val shortMonths = listOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    private val datePatterns = listOf(OCR_DATE_DMY, OCR_DATE_YMD, OCR_DATE_TEXTUAL, OCR_DATE_MONTH_FIRST)
+    private val spacedYear = Regex("""(?<=\d[/.-])([12])\s*([90])\s*(\d)\s*(\d)(?![\d:])""")
+    private val numericStamp = Regex("""(?<!\w)([0-9OoIl|]{1,4})\s*([/.-])\s*([0-9OoIl|]{1,2})\s*[/.-]\s*([0-9OoIl|]{1,4})(?!\w)""")
 
-        // Global search across entire text
-        return extractFromSingleLine(normalized.replace(Regex("""\s+"""), " "))
+    fun parseDateAndTimeFromText(text: String): Long? {
+        if (text.isBlank()) return null
+        var normalized = normalizeHindiDigits(text)
+            .replace(Regex("[／⁄∕\\\\]"), "/").replace(Regex("[–—‑−]"), "-")
+            .replace('：', ':').replace('\u00a0', ' ')
+            .replace(Regex("""(?<=\d{4})(?=\d{1,2}:\d{2})"""), " ")
+            .replace(Regex("""(?i)(?<=\d)(?=am\b|pm\b)"""), " ")
+            .replace(Regex("""(?i)(?<=\d)(?=gmt|utc)"""), " ")
+            .replace(Regex("""(?<=\d)\s*:\s*(?=\d)"""), ":")
+            .replace(Regex("""(?i)(?<=\d)(st|nd|rd|th)\b"""), "")
+            .replace(Regex("""(?i)\bsept\.?(?=\s)"""), "Sep")
+            .replace(Regex("""(?i)\b([a-z]{3})\.(?=\s+\d)"""), "$1")
+            .replace(Regex("""(?<=\d)\s*([/.-])\s*(?=\d)"""), "$1")
+            .replace(spacedYear, "$1$2$3$4")
+            .replace(Regex("""(?<!\d)(\d{1,2})\s+(\d{1,2})\s+((?:19|20|21)\d\d)(?!\d)"""), "$1/$2/$3")
+        normalized = numericStamp.replace(normalized) { match ->
+            if (match.value.count { it.isDigit() } < 4) match.value
+            else match.value.replace(Regex("[Oo]"), "0").replace(Regex("[Il|]"), "1")
+        }
+        hindiMonths.forEachIndexed { i, name ->
+            normalized = normalized.replace(name, shortMonths[i])
+        }
+        val lines = normalized.lines().map { it.trim() }
+        val scores = mutableMapOf<Long, Int>()
+        for ((index, line) in lines.withIndex()) {
+            val next = lines.getOrNull(index + 1).orEmpty()
+            val adjacentTime = if (OCR_TIME_PATTERN.matcher(next).lookingAt()) next else ""
+            val stamp = "$line $adjacentTime"
+            val clock = OCR_TIME_PATTERN.matcher(stamp.replace(Regex("""[+-]\d\d:\d\d"""), ""))
+            val time = if (clock.find()) clock.group() else ""
+            for (pattern in datePatterns) {
+                val matcher = pattern.matcher(line)
+                while (matcher.find()) {
+                    val token = matcher.group()
+                    val millis = extractFromSingleLine("$token $time") ?: continue
+                    var score = if (time.isNotEmpty()) 5 else 0
+                    if (weekdays.containsMatchIn(line)) score += 3
+                    if (stampWords.containsMatchIn(stamp)) score += 2
+                    if (Regex("""\d{4}""").containsMatchIn(token)) score++
+                    scores[millis] = maxOf(scores[millis] ?: 0, score)
+                }
+            }
+        }
+        val best = scores.values.maxOrNull() ?: return null
+        return scores.filterValues { it == best }.keys.singleOrNull()
     }
 
     private fun extractFromSingleLine(line: String): Long? {
@@ -406,8 +442,11 @@ object DateExtractor {
         // 1. Try DD/MM/YYYY or DD-MM-YYYY
         val dmyMatcher = OCR_DATE_DMY.matcher(line)
         if (dmyMatcher.find()) {
-            day = dmyMatcher.group(1)?.toIntOrNull()
-            month = (dmyMatcher.group(2)?.toIntOrNull() ?: 1) - 1
+            val first = dmyMatcher.group(1)?.toIntOrNull() ?: return null
+            val second = dmyMatcher.group(2)?.toIntOrNull() ?: return null
+            val monthFirst = second > 12 && first in 1..12
+            day = if (monthFirst) second else first
+            month = (if (monthFirst) first else second) - 1
             year = dmyMatcher.group(3)?.toIntOrNull()
         }
 
@@ -480,8 +519,8 @@ object DateExtractor {
     fun normalizeHindiDigits(input: String): String {
         val sb = StringBuilder(input.length)
         for (ch in input) {
-            if (ch in '०'..'९') {
-                sb.append((ch - '०' + '0'.code).toChar())
+            if (ch.isDigit()) {
+                sb.append(ch.digitToInt())
             } else {
                 sb.append(ch)
             }
@@ -495,74 +534,6 @@ object DateExtractor {
         return lower.contains("screenshot") || lower.contains("screen_") ||
                lower.contains("-wa") || lower.contains("whatsapp") ||
                lower.contains("telegram") || lower.contains("received")
-    }
-
-    private fun loadBottomCrop(
-        context: Context,
-        uri: Uri,
-        width: Int,
-        height: Int,
-        rotation: Int
-    ): Bitmap? {
-        return try {
-            val photoBounds = SmartCropDetector.detectSmartCrop(context, uri)
-
-            var sampleSize = 1
-            while (maxOf(width, height) / sampleSize > 3072) {
-                sampleSize *= 2
-            }
-
-            val options = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-
-            val rawBitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, options)
-            } ?: return null
-
-            // Correct EXIF orientation before calculating crop coordinates
-            val orientedBitmap = if (rotation != 0) {
-                val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-                val rotated = Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true)
-                if (rotated != rawBitmap) rawBitmap.recycle()
-                rotated
-            } else {
-                rawBitmap
-            }
-
-            val bw = orientedBitmap.width
-            val bh = orientedBitmap.height
-
-            // Map photoBounds to downsampled coordinates
-            val realLeft = (photoBounds.left * bw).toInt().coerceIn(0, bw - 1)
-            val realRight = (photoBounds.right * bw).toInt().coerceIn(realLeft + 10, bw)
-            val realTop = (photoBounds.top * bh).toInt().coerceIn(0, bh - 1)
-            // A dark GPS strip can itself be classified as a border.
-            val realBottom = bh
-
-            val realH = realBottom - realTop
-            val realW = realRight - realLeft
-
-            // Target bottom 45% of the true photograph where GPS watermark is located
-            val bannerH = (realH * 0.45f).toInt().coerceIn(10, realH)
-            val startY = (realBottom - bannerH).coerceIn(0, bh - bannerH)
-
-            val cropped = Bitmap.createBitmap(
-                orientedBitmap,
-                realLeft,
-                startY,
-                realW,
-                bannerH
-            )
-            if (cropped != orientedBitmap) {
-                orientedBitmap.recycle()
-            }
-            cropped
-        } catch (e: Exception) {
-            Log.e(TAG, "loadBottomCrop error: ${e.message}")
-            null
-        }
     }
 
     fun getExifOrientation(context: Context, uri: Uri): Int {

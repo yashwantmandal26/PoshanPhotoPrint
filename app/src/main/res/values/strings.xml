@@ -2,7 +2,6 @@
     <string name="app_name">Poshan Photo Print</string>
     <string name="subtitle">Anganwadi A4 Photo Report</string>
     <string name="select_photos">Select Photos from Gallery</string>
-    <string name="select_photos_hi">गैलरी से फोटो चुनें</string>
     <string name="select_photos_desc">Choose photos taken with GPS Map Camera. The app will auto-sort them in ascending date order into a neat 2-column grid.</string>
     <string name="processing_photos">Reading photos and timestamps…</string>
     <string name="reorder_title">Review &amp; Reorder Photos</string>

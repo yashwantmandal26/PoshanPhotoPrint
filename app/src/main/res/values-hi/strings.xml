@@ -18,4 +18,7 @@
     <string name="no_photos_selected">कृपया कम से कम 2 फोटो चुनें</string>
     <string name="page_summary">%1$d फोटो A4 शीट पर सेट हैं</string>
     <string name="a4_preview_title">A4 प्रिंट प्रीव्यू</string>
+    <string name="saved_reports">मेरी रिपोर्ट</string>
+    <string name="no_saved_reports">अभी कोई रिपोर्ट नहीं है</string>
+    <string name="create_new_report">नई रिपोर्ट बनाएँ</string>
 </resources>

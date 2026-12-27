@@ -21,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.PaddingValues
 import android.net.Uri
+import java.io.File
 import com.poshan.photoprint.core.model.ReportOptions
 import com.poshan.photoprint.core.layout.A4LayoutCalculator
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -268,14 +269,14 @@ fun A4PreviewScreen(
                         change.consume()
                         val point = change.position
                         dragOffset = point
-                        isHoveringDeleteZone = point.y < 0
+                        isHoveringDeleteZone = point.y < 0 || (point.y < 22.dp.toPx() && point.x in size.width * .28f..size.width * .72f)
                         edge = when {
                             point.y !in 0f..size.height.toFloat() -> 0
                             point.x <= size.width * .07f -> -1
                             point.x >= size.width * .93f -> 1
                             else -> 0
                         }
-                        val target = hit(point).takeUnless { it == draggedIndex } ?: -1
+                        val target = hit(point).takeUnless { isHoveringDeleteZone || it == draggedIndex } ?: -1
                         if (target >= 0 && target != hoveredTargetIndex)
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         hoveredTargetIndex = target
@@ -330,45 +331,78 @@ fun A4PreviewScreen(
         context.getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == true
     }
     var savingImages by remember { mutableStateOf(false) }
-    var savedPages by remember { mutableIntStateOf(0) }
-    fun saveOutput(pdf: Boolean) {
-        if (!pdf) {
-            if (savingImages) return
-            savingImages = true
-            savedPages = 0
-            scope.launch {
-                try {
-                    A4PdfGenerator.exportImages(context, uiState.photos, options, uiState.layoutPreset, uiState.exportQuality) { file, count ->
-                        checkNotNull(ExportHelper.saveImageToGallery(context, file))
-                        savedPages = count
-                    }
-                    Toast.makeText(context, if (isHindi) "गैलरी में $savedPages इमेज सहेजी गईं"
-                        else "Saved $savedPages images to Gallery", Toast.LENGTH_LONG).show()
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    Toast.makeText(context, if (isHindi) "$total में से $savedPages सहेजे गए। जगह और अनुमति जाँचें।"
-                        else "Saved $savedPages of $total. Check storage and permissions.", Toast.LENGTH_LONG).show()
-                } finally { savingImages = false }
-            }
-            return
-        }
-        val file = uiState.generatedPdfFile
-        if (file == null) {
-            Toast.makeText(context, PoshanStrings.preparingPdf(isHindi), Toast.LENGTH_SHORT).show()
-            return
-        }
+    var savingPdf by remember { mutableStateOf(false) }
+    var savedPages by rememberSaveable { mutableIntStateOf(0) }
+    var imageUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var pdfPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var matchingPdf by rememberSaveable { mutableStateOf<String?>(null) }
+    fun savePdf(file: File, askToOpen: Boolean) {
+        if (savingPdf) return
+        savingPdf = true
         scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    ExportHelper.savePdfToPublicDownloads(context, file)
-                }.getOrNull()
-            }
-            when {
-                result == null -> Toast.makeText(context, if (isHindi) "सहेज नहीं पाए" else "Save failed", Toast.LENGTH_SHORT).show()
-                else -> ExportHelper.openPdf(context, file)
-            }
+            try {
+                withContext(Dispatchers.IO) { checkNotNull(ExportHelper.savePdfToPublicDownloads(context, file)) }
+                if (askToOpen) pdfPath = file.path
+                else Toast.makeText(context, if (isHindi) "PDF भी डाउनलोड में सहेजी गई" else "PDF saved to Downloads", Toast.LENGTH_LONG).show()
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) {
+                Toast.makeText(context, if (isHindi) "PDF नहीं सहेजी गई। खाली जगह जाँचें।" else "Could not save PDF. Check free space.", Toast.LENGTH_LONG).show()
+            } finally { savingPdf = false }
         }
+    }
+    fun saveOutput(pdf: Boolean) {
+        val file = uiState.generatedPdfFile
+        if (pdf) {
+            if (file != null) savePdf(file, true)
+            return
+        }
+        if (savingImages) return
+        savingImages = true
+        savedPages = 0
+        scope.launch {
+            try {
+                var first: Uri? = null
+                A4PdfGenerator.exportImages(context, uiState.photos, options, uiState.layoutPreset, uiState.exportQuality) { page, count ->
+                    val saved = checkNotNull(ExportHelper.saveImageToGallery(context, page))
+                    if (first == null) first = saved
+                    savedPages = count
+                }
+                matchingPdf = file?.path
+                imageUri = first?.toString()
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) {
+                Toast.makeText(context, if (isHindi) "$total में से $savedPages सहेजे गए। जगह और अनुमति जाँचें।"
+                    else "Saved $savedPages of $total. Check storage and permissions.", Toast.LENGTH_LONG).show()
+            } finally { savingImages = false }
+        }
+    }
+    imageUri?.let { uri ->
+        AlertDialog(onDismissRequest = { imageUri = null },
+            title = { Text(if (isHindi) "गैलरी में सहेजा गया" else "Saved to Gallery") },
+            text = { Text(if (savedPages > 1) {
+                if (isHindi) "$savedPages इमेज सहेजी गईं। पहली इमेज खोलें?" else "$savedPages images saved. Open the first image?"
+            } else if (isHindi) "इमेज खोलें?" else "Open the image?") },
+            confirmButton = { Button({
+                imageUri = null
+                ExportHelper.openSavedImage(context, Uri.parse(uri))
+            }) { Text(if (isHindi) "हाँ, खोलें" else "Open image") } },
+            dismissButton = { TextButton({
+                imageUri = null
+                matchingPdf?.let { savePdf(File(it), false) }
+            }) {
+                Text(if (matchingPdf == null) (if (isHindi) "बंद करें" else "Close")
+                    else if (isHindi) "नहीं, PDF भी सहेजें" else "No, also save PDF")
+            } })
+    }
+    pdfPath?.let { path ->
+        AlertDialog(onDismissRequest = { pdfPath = null },
+            title = { Text(if (isHindi) "PDF सहेजी गई" else "PDF saved") },
+            text = { Text(if (isHindi) "डाउनलोड में सहेजी गई PDF खोलें?" else "Open the PDF saved to Downloads?") },
+            confirmButton = { Button({
+                pdfPath = null
+                ExportHelper.openPdf(context, File(path))
+            }) { Text(if (isHindi) "खोलें" else "Open PDF") } },
+            dismissButton = { TextButton({ pdfPath = null }) { Text(if (isHindi) "नहीं" else "No") } })
     }
     var pendingPdf by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -384,7 +418,30 @@ fun A4PreviewScreen(
     }
 
     val pdf = uiState.generatedPdfFile
-    val ready = pdf != null && !uiState.isExporting && !savingImages
+    // Allow a tap during rendering. Clear the request if the user changes the report.
+    var queued by remember(uiState.photos, options, uiState.layoutPreset, uiState.exportQuality) {
+        mutableStateOf<String?>(null)
+    }
+    fun perform(action: String) {
+        if (uiState.isExporting) {
+            queued = action
+            return
+        }
+        when (action) {
+            "images" -> requestSave(false)
+            "pdf" -> requestSave(true)
+            "print" -> pdf?.let { ExportHelper.printDocument(context, it) }
+            "share" -> pdf?.let { ExportHelper.shareToWhatsApp(context, it) }
+        }
+    }
+    LaunchedEffect(uiState.isExporting, pdf, queued) {
+        if (!uiState.isExporting) queued?.let { action ->
+            queued = null
+            if (pdf != null || action == "images") perform(action)
+        }
+    }
+    val idle = !savingPdf && !savingImages && queued == null
+    val ready = (pdf != null || uiState.isExporting) && idle
     val controls: @Composable () -> Unit = {
         Surface(shadowElevation = 3.dp) {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 4.dp),
@@ -408,10 +465,10 @@ fun A4PreviewScreen(
                             Icon(Icons.Default.ChevronRight, if (isHindi) "अगला पेज" else "Next page")
                         }
                     }
-                    if (uiState.isExporting) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    if (queued != null || savingPdf) Text(if (isHindi) "तैयार हो रहा है…" else "Preparing…", fontSize = 14.sp)
                     if (!uiState.isExporting && pdf == null && uiState.photos.isNotEmpty()) {
                         TextButton(onRetry, contentPadding = PaddingValues(4.dp)) { Text(if (isHindi) "फिर करें" else "Retry") }
-                    } else Text(uiState.progress, Modifier.padding(horizontal = 4.dp), fontSize = 14.sp, lineHeight = 16.sp)
+                    } else if (!uiState.isExporting) Text(uiState.progress, Modifier.padding(horizontal = 4.dp), fontSize = 14.sp, lineHeight = 16.sp)
                 }
                 }
                 val missing = uiState.photos.filter { it.dateMillis == null }
@@ -444,17 +501,17 @@ fun A4PreviewScreen(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ReportButton(Modifier.weight(1f), Icons.Default.Download,
-                        if (isHindi) "PDF सहेजें" else "Save PDF", ready, primary = true) { requestSave(true) }
+                        if (isHindi) "PDF सहेजें" else "Save PDF", ready, primary = true) { perform("pdf") }
                     ReportButton(Modifier.weight(1f), Icons.Default.Print, PoshanStrings.print(isHindi),
-                        ready, primary = true) { pdf?.let { ExportHelper.printDocument(context, it) } }
+                        ready, primary = true) { perform("print") }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ReportButton(Modifier.weight(1f), Icons.Default.Share, PoshanStrings.whatsApp(isHindi),
-                        ready, whatsapp = true) { pdf?.let { ExportHelper.shareToWhatsApp(context, it) } }
+                        ready, whatsapp = true) { perform("share") }
                     ReportButton(Modifier.weight(1f), Icons.Default.Image,
                         if (savingImages) "$savedPages / $total" else if (total == 1) PoshanStrings.saveImage(isHindi)
                         else if (isHindi) "$total इमेज सहेजें" else "Save $total images",
-                        !savingImages && uiState.photos.isNotEmpty() && !uiState.isExporting) { requestSave(false) }
+                        idle && uiState.photos.isNotEmpty()) { perform("images") }
                 }
             }
         }
@@ -489,9 +546,13 @@ fun A4PreviewScreen(
                     }
                 },
                 actions = {
-                    TextButton(onClick = { addPhotosPickerLauncher.launch("image/*") }, enabled = !uiState.isLoading) {
-                        Icon(Icons.Default.AddPhotoAlternate, null, Modifier.size(20.dp))
-                        Text(if (isHindi) " जोड़ें" else " Add", fontSize = 16.sp)
+                    if (!uiState.isLoading && uiState.photos.isNotEmpty()) {
+                        LayoutPill(isHindi, uiState.layoutPreset, options.perPage) { preset, count ->
+                            applyOptions(options.copy(perPage = count), uiState.exportQuality, preset)
+                        }
+                    }
+                    IconButton(onClick = { addPhotosPickerLauncher.launch("image/*") }, enabled = !uiState.isLoading) {
+                        Icon(Icons.Default.AddPhotoAlternate, if (isHindi) "फोटो जोड़ें" else "Add photos")
                     }
                     // Reset Button: Restores original ascending date sort and smoothly resets zoom
                     IconButton(
@@ -628,12 +689,10 @@ fun A4PreviewScreen(
                     )
                 }
             } else {
-                Column(
-                    modifier = Modifier.fillMaxSize(),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    // Keep paper constraints stable so pointerInput survives the toolbar change.
-                    Box(Modifier.fillMaxWidth().height(54.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                    if (swapIndex >= 0 || draggedIndex >= 0) Box(
+                        Modifier.fillMaxWidth().height(48.dp).zIndex(110f),
+                        contentAlignment = Alignment.Center) {
                         // Floating Delete Drop Target Zone when dragging
                         androidx.compose.animation.AnimatedVisibility(
                             visible = draggedIndex != -1,
@@ -685,16 +744,15 @@ fun A4PreviewScreen(
                                         Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 16.sp)
                                     TextButton({ swapId = null }) { Text(if (isHindi) "रद्द करें" else "Cancel") }
                                 }
-                            } else PageChoices(isHindi, options.perPage) { count ->
-                                applyOptions(options.copy(perPage = count), uiState.exportQuality, uiState.layoutPreset)
                             }
                         }
                     }
                     // A4 Paper Sheet (Canvas with true 1:1.414 ratio)
                     Box(
                         modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(0.94f)
+                            .align(Alignment.Center)
+                            .fillMaxHeight()
+                            .fillMaxWidth(0.98f)
                             .padding(vertical = 4.dp)
                             .graphicsLayer {
                                 scaleX = animZoom.value
@@ -778,7 +836,7 @@ fun A4PreviewScreen(
 
                                                 Box(
                                                     modifier = Modifier
-                                                        .offset(x = slotX, y = slotY)
+                                                        .offset { IntOffset(slotX.roundToPx(), slotY.roundToPx()) }
                                                         .size(width = slotW, height = slotH)
                                                         .clip(RoundedCornerShape(4.dp))
                                                         .background(Color(0xFFFAFAFA))
