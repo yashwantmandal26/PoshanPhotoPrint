@@ -1,14 +1,8 @@
 package com.poshan.photoprint
 
 import android.net.Uri
+import com.poshan.photoprint.ui.screens.LanguageChoice
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -34,6 +28,7 @@ enum class PoshanScreen {
 @Composable
 fun MainNavigation(
     sharedUris: List<Uri> = emptyList(),
+    onConsumed: () -> Unit = {},
     viewModel: PoshanViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -43,33 +38,35 @@ fun MainNavigation(
     LaunchedEffect(Unit) {
         viewModel.initLanguage(context)
         viewModel.loadSavedReports(context)
+        if (currentScreen == PoshanScreen.PREVIEW && uiState.photos.isEmpty() && !uiState.isLoading)
+            currentScreen = PoshanScreen.HOME
+    }
+
+    if (!uiState.languageChosen) {
+        LanguageChoice { viewModel.toggleLanguage(context, it) }
+        return
     }
 
     // Direct launch into A4 Screen when photos are shared from phone Gallery
     LaunchedEffect(sharedUris) {
         if (sharedUris.isNotEmpty()) {
-            viewModel.loadSelectedPhotos(context, sharedUris)
+            if (uiState.photos.isEmpty()) viewModel.loadSelectedPhotos(context, sharedUris)
+            else viewModel.addPhotosToCurrentReport(context, sharedUris)
+            onConsumed()
             currentScreen = PoshanScreen.PREVIEW
         }
     }
 
-    AnimatedContent(
-        targetState = currentScreen,
-        transitionSpec = {
-            if (targetState.ordinal > initialState.ordinal) {
-                (slideInHorizontally(animationSpec = tween(300)) { width -> width / 3 } + fadeIn(animationSpec = tween(300)))
-                    .togetherWith(slideOutHorizontally(animationSpec = tween(300)) { width -> -width / 3 } + fadeOut(animationSpec = tween(300)))
-            } else {
-                (slideInHorizontally(animationSpec = tween(300)) { width -> -width / 3 } + fadeIn(animationSpec = tween(300)))
-                    .togetherWith(slideOutHorizontally(animationSpec = tween(300)) { width -> width / 3 } + fadeOut(animationSpec = tween(300)))
-            }
-        },
-        label = "ScreenTransition"
-    ) { screen ->
+    val screen = currentScreen
+    run {
         when (screen) {
             PoshanScreen.HOME -> {
                 HomeScreen(
                     uiState = uiState,
+                    onResume = {
+                        if (uiState.photos.isEmpty()) uiState.draft?.let { viewModel.loadReportForEditing(context, it) }
+                        currentScreen = PoshanScreen.PREVIEW
+                    },
                     onPhotosSelected = { uris ->
                         // Direct sort & immediately display A4 Sheet!
                         viewModel.loadSelectedPhotos(context, uris)
@@ -95,13 +92,16 @@ fun MainNavigation(
                 A4PreviewScreen(
                     uiState = uiState,
                     onBack = { currentScreen = PoshanScreen.HOME },
+                    onConfigure = { options, quality -> viewModel.configure(context, options, quality) },
+                    onUndo = { viewModel.history(context, false) },
+                    onRedo = { viewModel.history(context, true) },
                     onResetSort = { viewModel.resetToDefaultSort(context) },
                     onSwapPhotos = { a, b -> viewModel.swapPhotos(a, b, context) },
                     onReplaceSinglePhoto = { index, uri -> viewModel.replaceSinglePhoto(context, index, uri) },
                     onRemovePhoto = { index -> viewModel.removePhoto(index, context) },
                     onAddPhotos = { uris -> viewModel.addPhotosToCurrentReport(context, uris) },
                     onStartCrop = { photo -> viewModel.startCroppingPhoto(photo) },
-                    onSelectExportQuality = { quality -> viewModel.setExportQuality(quality, context) },
+                    onRetry = { viewModel.generateA4Files(context) },
                     onSelectLayoutPreset = { preset -> viewModel.setLayoutPreset(preset, context) },
                     onStartEditDate = { photo -> viewModel.startEditingDate(photo) },
                     onClearSnackbar = { viewModel.clearSnackbar() }
@@ -131,6 +131,7 @@ fun MainNavigation(
     uiState.editingPhoto?.let { photoToEdit ->
         DateEditDialog(
             photo = photoToEdit,
+            isHindi = uiState.isHindi,
             onDismiss = { viewModel.cancelEditingDate() },
             onConfirm = { newDateMillis ->
                 viewModel.applyDateChange(photoToEdit.id, newDateMillis)

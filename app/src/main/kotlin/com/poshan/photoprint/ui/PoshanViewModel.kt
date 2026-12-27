@@ -1,6 +1,13 @@
 package com.poshan.photoprint.ui
 
 import android.content.Context
+import com.poshan.photoprint.core.model.ReportOptions
+import com.poshan.photoprint.core.model.PhotoSortOrder
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.security.MessageDigest
+import java.security.DigestInputStream
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
@@ -31,6 +38,9 @@ import java.util.UUID
 
 data class PoshanUiState(
     val photos: List<PhotoItem> = emptyList(),
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
+    val draft: ReportRecord? = null,
     val isLoading: Boolean = false,
     val loadingMessage: String = "",
     val a4Plan: A4PagePlan? = null,
@@ -41,9 +51,12 @@ data class PoshanUiState(
     val replacingIndex: Int? = null,
     val snackbarMessage: String? = null,
     val savedReports: List<ReportRecord> = emptyList(),
-    val isHindi: Boolean = false,
+    val options: ReportOptions = ReportOptions(),
+    val progress: String = "",
+    val languageChosen: Boolean = false,
+    val isHindi: Boolean = true,
     val isDarkTheme: Boolean = false, // White theme mode by default
-    val exportQuality: ExportQuality = ExportQuality.WHATSAPP,
+    val exportQuality: ExportQuality = ExportQuality.COMPRESSED,
     val layoutPreset: LayoutPreset = LayoutPreset.JUSTIFIED,
     val croppingPhoto: PhotoItem? = null
 )
@@ -55,16 +68,15 @@ class PoshanViewModel : ViewModel() {
 
     fun initLanguage(context: Context) {
         val prefs = context.getSharedPreferences("poshan_prefs", Context.MODE_PRIVATE)
-        val savedIsHindi = prefs.getBoolean("is_hindi", false) // English default
+        val savedIsHindi = prefs.getBoolean("is_hindi", true)
         val savedIsDark = prefs.getBoolean("is_dark_theme", false) // White theme default
-        _uiState.update { it.copy(isHindi = savedIsHindi, isDarkTheme = savedIsDark) }
+        _uiState.update { it.copy(languageChosen = prefs.contains("is_hindi"), isHindi = savedIsHindi, isDarkTheme = savedIsDark) }
     }
 
-    fun toggleLanguage(context: Context) {
-        val next = !_uiState.value.isHindi
+    fun toggleLanguage(context: Context, next: Boolean = !_uiState.value.isHindi) {
         val prefs = context.getSharedPreferences("poshan_prefs", Context.MODE_PRIVATE)
         prefs.edit().putBoolean("is_hindi", next).apply()
-        _uiState.update { it.copy(isHindi = next) }
+        _uiState.update { it.copy(isHindi = next, languageChosen = true) }
     }
 
     fun toggleTheme(context: Context) {
@@ -74,59 +86,114 @@ class PoshanViewModel : ViewModel() {
         _uiState.update { it.copy(isDarkTheme = next) }
     }
 
-    fun loadSelectedPhotos(context: Context, uris: List<Uri>) {
-        if (uris.isEmpty()) return
+    fun configure(context: Context, options: ReportOptions, quality: ExportQuality) {
+        if (_uiState.value.isLoading) return
+        if (_uiState.value.options == options && _uiState.value.exportQuality == quality) return
+        _uiState.update {
+            val photos = if (it.options.sortOrder != options.sortOrder)
+                ChronologicalSorter.sort(it.photos, options.sortOrder) else it.photos
+            it.copy(options = options, exportQuality = quality, photos = photos,
+                a4Plan = A4LayoutCalculator.computeLayout(photos.map { p -> p.aspectRatio }, preset = it.layoutPreset))
+        }
+        generateA4Files(context)
+    }
 
+    private data class Edit(val photos: List<PhotoItem>, val preset: LayoutPreset, val quality: ExportQuality, val options: ReportOptions)
+    private val undo = ArrayDeque<Edit>()
+    private val redo = ArrayDeque<Edit>()
+    private var previous: Edit? = null
+    private var session = UUID.randomUUID().toString()
+    private var render: Job? = null
+    private val renderLock = Mutex()
+    private val draftLock = Mutex()
+    @Volatile private var revision = 0L
+
+    private fun newSession() {
+        session = UUID.randomUUID().toString()
+        undo.clear()
+        redo.clear()
+        previous = null
+    }
+
+    fun history(context: Context, forward: Boolean) {
+        if (_uiState.value.isLoading) return
+        val from = if (forward) redo else undo
+        val to = if (forward) undo else redo
+        val current = previous ?: return
+        val next = from.removeLastOrNull() ?: return
+        to.addLast(current)
+        previous = next
+        _uiState.update { it.copy(photos = next.photos, layoutPreset = next.preset,
+            exportQuality = next.quality, options = next.options, a4Plan = A4LayoutCalculator.computeLayout(
+                next.photos.map { p -> p.aspectRatio }, preset = next.preset)) }
+        generateA4Files(context)
+    }
+
+    fun loadSelectedPhotos(context: Context, uris: List<Uri>) = importPhotos(context, uris, fresh = true)
+    fun addPhotosToCurrentReport(context: Context, newUris: List<Uri>) = importPhotos(context, newUris)
+    fun replaceSinglePhoto(context: Context, index: Int, newUri: Uri) {
+        if (index in _uiState.value.photos.indices) importPhotos(context, listOf(newUri), replace = index)
+    }
+
+    private val fingerprints = mutableMapOf<String, String>()
+
+    private fun fingerprint(context: Context, uri: Uri): String {
+        fingerprints[uri.toString()]?.let { return it }
+        val hash = MessageDigest.getInstance("SHA-256")
+        DigestInputStream(requireNotNull(context.contentResolver.openInputStream(uri)), hash).use {
+            val buffer = ByteArray(65536)
+            while (it.read(buffer) != -1) Unit
+        }
+        return android.util.Base64.encodeToString(hash.digest(), android.util.Base64.NO_WRAP).also { fingerprints[uri.toString()] = it }
+    }
+
+    private fun importPhotos(context: Context, uris: List<Uri>, fresh: Boolean = false, replace: Int? = null) {
+        val state = _uiState.value
+        if (uris.isEmpty() || state.isLoading) return
+        val app = context.applicationContext
+        val hi = state.isHindi
+        _uiState.update { it.copy(isLoading = true, loadingMessage = if (hi) "फोटो पढ़ रहे हैं…" else "Reading photos…") }
         viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isLoading = true,
-                    loadingMessage = "फोटो और तारीख पढ़ी जा रही है... (0/${uris.size})"
-                )
-            }
-
-            val photoItems = mutableListOf<PhotoItem>()
-            val appContext = context.applicationContext
-
-            uris.forEachIndexed { index, uri ->
-                _uiState.update {
-                    it.copy(
-                        loadingMessage = "फोटो ${index + 1}/${uris.size} की तारीख जांची जा रही है..."
-                    )
+            val items = if (fresh) mutableListOf() else state.photos.toMutableList()
+            var duplicates = 0
+            var failed = 0
+            withContext(Dispatchers.IO) {
+                val seen = items.mapNotNull { runCatching { fingerprint(app, it.uri) }.getOrNull() }.toMutableSet()
+                uris.forEachIndexed { i, uri ->
+                    ensureActive()
+                    _uiState.update { it.copy(loadingMessage = if (hi) "फोटो ${i+1} / ${uris.size}" else "Processing ${i+1} of ${uris.size}") }
+                    try {
+                        val id = UUID.randomUUID().toString()
+                        val name = getFileName(app, uri)
+                        val (local, key) = persistPhotoLocally(app, uri, id)
+                        if (key in seen) {
+                            duplicates++
+                            return@forEachIndexed
+                        }
+                        val result = DateExtractor.extract(app, local, name)
+                        require(result.width > 0 && result.height > 0)
+                        seen.add(key)
+                        val photo = PhotoItem(id = id, uri = local, dateMillis = result.dateMillis,
+                            dateSource = result.source, width = result.width, height = result.height,
+                            orderIndex = replace ?: items.size)
+                        if (replace == null) items.add(photo) else items[replace] = photo
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { failed++ }
                 }
-
-                val photoId = UUID.randomUUID().toString()
-                val persistentUri = persistPhotoLocally(appContext, uri, photoId)
-                val fileName = getFileName(appContext, persistentUri)
-                val result = DateExtractor.extract(appContext, persistentUri, fileName)
-
-                photoItems.add(
-                    PhotoItem(
-                        id = photoId,
-                        uri = persistentUri,
-                        dateMillis = result.dateMillis,
-                        dateDisplay = PhotoItem.formatDateDisplay(result.dateMillis),
-                        dateSource = result.source,
-                        width = result.width,
-                        height = result.height,
-                        orderIndex = index
-                    )
-                )
             }
-
-            // Auto-sort ascending by date
-            val sortedPhotos = ChronologicalSorter.sortByAscendingDate(photoItems)
-            val plan = A4LayoutCalculator.computeLayout(sortedPhotos.map { it.aspectRatio }, preset = _uiState.value.layoutPreset)
-
-            _uiState.update {
-                it.copy(
-                    photos = sortedPhotos,
-                    a4Plan = plan,
-                    isLoading = false,
-                    loadingMessage = ""
-                )
+            val message = if (duplicates + failed == 0) null else if (hi)
+                "डुप्लिकेट: $duplicates • पढ़ नहीं पाए: $failed" else "Duplicates skipped: $duplicates • Unreadable: $failed"
+            if (duplicates + failed == uris.size) {
+                _uiState.update { it.copy(isLoading = false, snackbarMessage = message) }
+                return@launch
             }
-            generateA4Files(appContext)
+            if (fresh) newSession()
+            val options = if (fresh) ReportOptions() else state.options
+            val photos = ChronologicalSorter.sort(items, options.sortOrder)
+            _uiState.update { it.copy(photos = photos, options = options, exportQuality = if (fresh) ExportQuality.COMPRESSED else it.exportQuality, isLoading = false, replacingIndex = null,
+                snackbarMessage = message, a4Plan = A4LayoutCalculator.computeLayout(
+                    photos.map { p -> p.aspectRatio }, preset = it.layoutPreset)) }
+            generateA4Files(app)
         }
     }
 
@@ -136,7 +203,7 @@ class PoshanViewModel : ViewModel() {
         val plan = A4LayoutCalculator.computeLayout(reordered.map { it.aspectRatio }, preset = _uiState.value.layoutPreset)
 
         _uiState.update {
-            it.copy(photos = reordered, a4Plan = plan)
+            it.copy(photos = reordered, a4Plan = plan, options = it.options.copy(sortOrder = PhotoSortOrder.NONE))
         }
     }
 
@@ -152,6 +219,7 @@ class PoshanViewModel : ViewModel() {
             _uiState.update {
                 it.copy(
                     photos = current,
+                    options = it.options.copy(sortOrder = PhotoSortOrder.NONE),
                     a4Plan = plan,
                     snackbarMessage = PoshanStrings.swapNotification(isHindi, indexA + 1, indexB + 1)
                 )
@@ -168,6 +236,7 @@ class PoshanViewModel : ViewModel() {
         _uiState.update {
             it.copy(
                 photos = sorted,
+                options = it.options.copy(sortOrder = PhotoSortOrder.ASCENDING),
                 a4Plan = plan,
                 snackbarMessage = PoshanStrings.resetNotification(isHindi)
             )
@@ -209,10 +278,12 @@ class PoshanViewModel : ViewModel() {
         }
 
         _uiState.update {
+            val sorted = ChronologicalSorter.sort(updated, it.options.sortOrder)
             it.copy(
-                photos = updated,
+                photos = sorted,
+                a4Plan = A4LayoutCalculator.computeLayout(sorted.map { p -> p.aspectRatio }, preset = it.layoutPreset),
                 editingPhoto = null,
-                snackbarMessage = "तारीख सुरक्षित हो गई"
+                snackbarMessage = if (it.isHindi) "तारीख सहेजी गई" else "Date saved"
             )
         }
     }
@@ -239,140 +310,12 @@ class PoshanViewModel : ViewModel() {
         }
     }
 
-    fun replaceSinglePhoto(context: Context, index: Int, newUri: Uri) {
-        if (index !in _uiState.value.photos.indices) return
-
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isLoading = true,
-                    loadingMessage = if (it.isHindi) "फोटो #${index + 1} बदली जा रही है..." else "Replacing photo #${index + 1}..."
-                )
-            }
-            val appContext = context.applicationContext
-            val photoId = UUID.randomUUID().toString()
-            val persistentUri = persistPhotoLocally(appContext, newUri, photoId)
-            val fileName = getFileName(appContext, persistentUri)
-            val result = DateExtractor.extract(appContext, persistentUri, fileName)
-
-            val updatedPhoto = PhotoItem(
-                id = photoId,
-                uri = persistentUri,
-                dateMillis = result.dateMillis,
-                dateDisplay = PhotoItem.formatDateDisplay(result.dateMillis),
-                dateSource = result.source,
-                width = result.width,
-                height = result.height,
-                orderIndex = index
-            )
-
-            val mutable = _uiState.value.photos.toMutableList()
-            mutable[index] = updatedPhoto
-            val plan = A4LayoutCalculator.computeLayout(mutable.map { it.aspectRatio }, preset = _uiState.value.layoutPreset)
-
-            _uiState.update {
-                it.copy(
-                    photos = mutable,
-                    a4Plan = plan,
-                    isLoading = false,
-                    snackbarMessage = if (it.isHindi) "फोटो #${index + 1} बदल दी गई" else "Photo #${index + 1} replaced successfully"
-                )
-            }
-            generateA4Files(appContext)
-        }
-    }
-
-    fun addPhotosToCurrentReport(context: Context, newUris: List<Uri>) {
-        if (newUris.isEmpty()) return
-
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isLoading = true,
-                    loadingMessage = if (it.isHindi) "नई फोटो जोड़ी जा रही हैं..." else "Adding new photos..."
-                )
-            }
-            val appContext = context.applicationContext
-            val currentList = _uiState.value.photos.toMutableList()
-            val startOrderIndex = currentList.size
-
-            val newlyExtracted = newUris.mapIndexed { idx, uri ->
-                val photoId = UUID.randomUUID().toString()
-                val persistentUri = persistPhotoLocally(appContext, uri, photoId)
-                val fileName = getFileName(appContext, persistentUri)
-                val result = DateExtractor.extract(appContext, persistentUri, fileName)
-                PhotoItem(
-                    id = photoId,
-                    uri = persistentUri,
-                    dateMillis = result.dateMillis,
-                    dateDisplay = PhotoItem.formatDateDisplay(result.dateMillis),
-                    dateSource = result.source,
-                    width = result.width,
-                    height = result.height,
-                    orderIndex = startOrderIndex + idx
-                )
-            }
-
-            currentList.addAll(newlyExtracted)
-            val finalPhotos = currentList.mapIndexed { i, p -> p.copy(orderIndex = i) }
-
-            val plan = A4LayoutCalculator.computeLayout(
-                finalPhotos.map { it.aspectRatio },
-                preset = _uiState.value.layoutPreset
-            )
-
-            _uiState.update {
-                it.copy(
-                    photos = finalPhotos,
-                    a4Plan = plan,
-                    isLoading = false,
-                    snackbarMessage = if (it.isHindi) "${newlyExtracted.size} नई फोटो जोड़ी गईं" else "${newlyExtracted.size} new photo(s) added"
-                )
-            }
-
-            generateA4Files(appContext)
-        }
-    }
-
     fun startReplacingPhoto(index: Int) {
         _uiState.update { it.copy(replacingIndex = index) }
     }
 
     fun replacePhoto(context: Context, newUri: Uri) {
-        val index = _uiState.value.replacingIndex ?: return
-        if (index !in _uiState.value.photos.indices) return
-
-        viewModelScope.launch {
-            val appContext = context.applicationContext
-            val photoId = UUID.randomUUID().toString()
-            val persistentUri = persistPhotoLocally(appContext, newUri, photoId)
-            val fileName = getFileName(appContext, persistentUri)
-            val result = DateExtractor.extract(appContext, persistentUri, fileName)
-
-            val updatedPhoto = PhotoItem(
-                id = photoId,
-                uri = persistentUri,
-                dateMillis = result.dateMillis,
-                dateDisplay = PhotoItem.formatDateDisplay(result.dateMillis),
-                dateSource = result.source,
-                width = result.width,
-                height = result.height,
-                orderIndex = index
-            )
-
-            val mutable = _uiState.value.photos.toMutableList()
-            mutable[index] = updatedPhoto
-            val plan = A4LayoutCalculator.computeLayout(mutable.map { it.aspectRatio }, preset = _uiState.value.layoutPreset)
-
-            _uiState.update {
-                it.copy(
-                    photos = mutable,
-                    a4Plan = plan,
-                    replacingIndex = null,
-                    snackbarMessage = "फोटो बदल दी गई"
-                )
-            }
-        }
+        _uiState.value.replacingIndex?.let { replaceSinglePhoto(context, it, newUri) }
     }
 
     fun startCroppingPhoto(photo: PhotoItem) {
@@ -395,12 +338,12 @@ class PoshanViewModel : ViewModel() {
             var w = targetPhoto.width
             var h = targetPhoto.height
             try {
-                appContext.contentResolver.openInputStream(newUri)?.use { stream ->
+                withContext(Dispatchers.IO) { appContext.contentResolver.openInputStream(newUri)?.use { stream ->
                     val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     android.graphics.BitmapFactory.decodeStream(stream, null, opts)
                     w = opts.outWidth
                     h = opts.outHeight
-                }
+                } }
             } catch (_: Exception) { }
 
             val updatedPhoto = targetPhoto.copy(
@@ -440,59 +383,88 @@ class PoshanViewModel : ViewModel() {
                     snackbarMessage = if (isHindi) "फोटो #${index + 1} हटा दी गई" else "Photo #${index + 1} removed"
                 )
             }
-            if (reIndexed.isNotEmpty()) {
-                generateA4Files(context)
-            }
+            generateA4Files(context)
         }
     }
 
     fun generateA4Files(context: Context, onComplete: ((pdf: File, img: File) -> Unit)? = null) {
-        val photos = _uiState.value.photos
-        if (photos.isEmpty()) return
-
-        viewModelScope.launch {
-            _uiState.update { it.copy(isExporting = true) }
-
-            val appContext = context.applicationContext
-            val outputDir = File(appContext.cacheDir, "generated_reports").apply { mkdirs() }
-            val timestamp = System.currentTimeMillis()
-            val pdfFile = File(outputDir, "Poshan_Report_$timestamp.pdf")
-            val imgFile = File(outputDir, "Poshan_Report_$timestamp.jpg")
-
-            val quality = _uiState.value.exportQuality
-            val preset = _uiState.value.layoutPreset
-            A4PdfGenerator.generatePdf(appContext, photos, pdfFile, quality = quality, preset = preset)
-            A4PdfGenerator.generateImage(appContext, photos, imgFile, preset = preset)
-
-            // Auto-archive into Saved Reports database (Strictly in English)
-            val db = ReportDatabase.getInstance(appContext)
-            val monthTitle = ReportRecord.formatMonthTitle(timestamp)
-            val countSuffix = if (photos.size == 1) "1 Photo" else "${photos.size} Photos"
-            val record = ReportRecord(
-                title = "$monthTitle ($countSuffix)",
-                createdAtMillis = timestamp,
-                photoCount = photos.size,
-                pdfPath = pdfFile.absolutePath,
-                imagePath = imgFile.absolutePath,
-                photosJson = serializePhotosToJson(photos)
-            )
-            db.saveReport(record)
-            val allReports = db.getAllReports()
-
-            _uiState.update {
-                it.copy(
-                    generatedPdfFile = pdfFile,
-                    generatedImageFile = imgFile,
-                    isExporting = false,
-                    savedReports = allReports
-                )
+        val app = context.applicationContext
+        val state = _uiState.value
+        val edit = Edit(state.photos, state.layoutPreset, state.exportQuality, state.options)
+        previous?.takeIf { it != edit }?.let {
+            undo.addLast(it)
+            if (undo.size > 30) undo.removeFirst()
+            redo.clear()
+        }
+        previous = edit
+        val token = ++revision
+        val id = session
+        render?.cancel()
+        _uiState.update { it.copy(canUndo = undo.isNotEmpty(), canRedo = redo.isNotEmpty(),
+            progress = "", generatedPdfFile = null, generatedImageFile = null, isExporting = edit.photos.isNotEmpty()) }
+        render = viewModelScope.launch {
+            try {
+                val json = withContext(Dispatchers.IO) {
+                    val data = serializePhotosToJson(edit.photos, edit.options.json().put("renderVersion", 2).put("reportId", id).put("quality", edit.quality.name).put("preset", edit.preset.name))
+                    draftLock.withLock {
+                        if (token == revision) {
+                            val prefs = app.getSharedPreferences("draft", Context.MODE_PRIVATE)
+                            check(prefs.edit().putString("photos", data).putString("layout", edit.preset.name)
+                                .putString("quality", edit.quality.name).commit())
+                        }
+                    }
+                    data
+                }
+                _uiState.update { it.copy(draft = null) }
+                if (edit.photos.isEmpty()) return@launch
+                val existing = state.savedReports.firstOrNull { it.id == id && it.photosJson == json }
+                if (existing != null) {
+                    val pdf = File(existing.pdfPath)
+                    val img = existing.imagePath?.let { File(it) }
+                    if (img != null && pdf.length() > 0 && img.length() > 0) {
+                        _uiState.update { it.copy(generatedPdfFile = pdf, generatedImageFile = img,
+                            isExporting = false, progress = "${(pdf.length()+999)/1000} KB") }
+                        onComplete?.invoke(pdf, img)
+                        return@launch
+                    }
+                }
+                delay(450)
+                renderLock.withLock {
+                    val now = System.currentTimeMillis()
+                    val dir = File(app.filesDir, "reports").apply { mkdirs() }
+                    val pdf = File(dir, "Poshan_Report_$now.pdf")
+                    val img = File(dir, "Poshan_Report_$now.jpg")
+                    val reports = withContext(Dispatchers.IO) {
+                        A4PdfGenerator.generatePdf(app, edit.photos, pdf, quality = edit.quality,
+                            preset = edit.preset, options = edit.options, cover = img) { page, total ->
+                            if (token == revision) _uiState.update { it.copy(progress = "$page / $total") }
+                        }
+                        ensureActive()
+                        val db = ReportDatabase.getInstance(app)
+                        val count = edit.photos.size
+                        db.saveReport(ReportRecord(id = id, title = edit.options.lines.firstOrNull() ?: "",
+                            createdAtMillis = now, photoCount = count, pdfPath = pdf.path, imagePath = img.path, photosJson = json))
+                        db.getAllReports()
+                    }
+                    if (token == revision) {
+                        _uiState.update { it.copy(generatedPdfFile = pdf, generatedImageFile = img,
+                            savedReports = reports, isExporting = false, progress = "${(pdf.length()+999)/1000} KB") }
+                        onComplete?.invoke(pdf, img)
+                    }
+                }
+            } catch (e: A4PdfGenerator.PrintBudgetExceeded) {
+                if (token == revision) _uiState.update { it.copy(isExporting = false,
+                    snackbarMessage = if (it.isHindi) "2 MB में प्रिंट साफ़ नहीं रहेगा। ओरिजिनल चुनें या कम पेज रखें।"
+                        else "Too many pages for a clear 2 MB print. Choose Original or fewer pages.") }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (token == revision) _uiState.update { it.copy(isExporting = false,
+                    snackbarMessage = if (it.isHindi) "रिपोर्ट सहेज नहीं पाए। जगह जाँचें।" else "Could not save report. Check available storage.") }
             }
-
-            onComplete?.invoke(pdfFile, imgFile)
         }
     }
 
-    private fun serializePhotosToJson(photos: List<PhotoItem>): String {
+    private fun serializePhotosToJson(photos: List<PhotoItem>, settings: JSONObject? = null): String {
         val arr = JSONArray()
         photos.forEach { photo ->
             val obj = JSONObject().apply {
@@ -505,6 +477,7 @@ class PoshanViewModel : ViewModel() {
                 put("height", photo.height)
                 put("orderIndex", photo.orderIndex)
             }
+            if (arr.length() == 0 && settings != null) obj.put("settings", settings)
             arr.put(obj)
         }
         return arr.toString()
@@ -523,35 +496,47 @@ class PoshanViewModel : ViewModel() {
         }
     }
 
-    private fun persistPhotoLocally(context: Context, sourceUri: Uri, photoId: String): Uri {
-        return try {
-            if (sourceUri.scheme == "file") {
-                val f = File(sourceUri.path ?: "")
-                if (f.exists() && f.absolutePath.startsWith(context.filesDir.absolutePath)) {
-                    return sourceUri
-                }
+    private fun persistPhotoLocally(context: Context, sourceUri: Uri, photoId: String): Pair<Uri, String> {
+        val dir = File(context.filesDir, "report_photos").apply { mkdirs() }
+        val temp = File(dir, "$photoId.part")
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            DigestInputStream(requireNotNull(context.contentResolver.openInputStream(sourceUri)), digest).use { input ->
+                temp.outputStream().use { input.copyTo(it, 65536) }
             }
-            val photosDir = File(context.filesDir, "report_photos").apply { mkdirs() }
-            val targetFile = File(photosDir, "${photoId}.jpg")
-            context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                FileOutputStream(targetFile).use { output ->
-                    input.copyTo(output)
-                }
-            }
-            if (targetFile.exists() && targetFile.length() > 0) {
-                Uri.fromFile(targetFile)
-            } else {
-                sourceUri
-            }
+            check(temp.length() > 0)
+            val key = android.util.Base64.encodeToString(digest.digest(), android.util.Base64.NO_WRAP)
+            val target = File(dir, key.replace('/', '_') + ".jpg")
+            if (target.length() != temp.length()) check(temp.renameTo(target)) else target.setLastModified(System.currentTimeMillis())
+            val uri = Uri.fromFile(target)
+            fingerprints[uri.toString()] = key
+            return uri to key
+        } finally {
+            temp.delete()
+        }
+    }
+
+    private fun storeRecovered(bitmap: Bitmap, dir: File): Uri {
+        val file = File(dir, UUID.randomUUID().toString() + ".jpg")
+        try {
+            file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 97, it)) }
+            return Uri.fromFile(file)
         } catch (e: Exception) {
-            e.printStackTrace()
-            sourceUri
+            file.delete()
+            throw e
         }
     }
 
     fun loadReportForEditing(context: Context, report: ReportRecord) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, loadingMessage = "Opening report in edit mode...") }
+        if (_uiState.value.isLoading) return
+        _uiState.update { it.copy(isLoading = true, loadingMessage = if (it.isHindi) "रिपोर्ट खोल रहे हैं…" else "Opening report…") }
+        viewModelScope.launch(Dispatchers.IO) {
+            val prefs = context.getSharedPreferences("draft", Context.MODE_PRIVATE)
+            val settings = runCatching { JSONArray(report.photosJson ?: "[]").optJSONObject(0)?.optJSONObject("settings") }.getOrNull()
+            var options = ReportOptions.read(settings)
+            val preset = LayoutPreset.entries.find { it.name == settings?.optString("preset") } ?: if (report.id == "draft") LayoutPreset.entries.find { it.name == prefs.getString("layout", "") } else null
+            val quality = ExportQuality.fromSaved(settings?.optString("quality"))
+                ?: if (report.id == "draft") ExportQuality.fromSaved(prefs.getString("quality", "")) else null
 
             val appContext = context.applicationContext
             val photosDir = File(appContext.filesDir, "report_photos").apply { mkdirs() }
@@ -599,120 +584,178 @@ class PoshanViewModel : ViewModel() {
                 }
             }
 
-            // Fallback for legacy reports without serialized photo items
-            if (loadedPhotos.isEmpty()) {
-                if (report.imagePath != null && File(report.imagePath).exists()) {
-                    val file = File(report.imagePath)
-                    val uri = Uri.fromFile(file)
-                    loadedPhotos.add(
-                        PhotoItem(
-                            uri = uri,
-                            dateMillis = report.createdAtMillis,
-                            dateDisplay = PhotoItem.formatDateDisplay(report.createdAtMillis),
-                            dateSource = DateSource.MANUAL
-                        )
-                    )
+            // A draft may refer to an earlier render. Only use an exact match.
+            val backup = if (report.id == "draft") {
+                ReportDatabase.getInstance(appContext).getAllReports().firstOrNull {
+                    it.id == settings?.optString("reportId") && it.photosJson == report.photosJson
                 }
-            }
-
-            // Extract individual photo crops from composite A4 image if original URIs are unreadable
-            val hasUnreadablePhotos = loadedPhotos.any { !canReadUri(appContext, it.uri) }
-            if (hasUnreadablePhotos && report.imagePath != null && File(report.imagePath).exists()) {
-                try {
-                    val a4Bitmap = BitmapFactory.decodeFile(report.imagePath)
-                    if (a4Bitmap != null) {
-                        val aspectRatios = loadedPhotos.map { it.aspectRatio }
-                        val plan = A4LayoutCalculator.computeLayout(
-                            photoAspectRatios = aspectRatios,
-                            pageWidth = a4Bitmap.width,
-                            pageHeight = a4Bitmap.height,
-                            preset = _uiState.value.layoutPreset
-                        )
-
-                        loadedPhotos.forEachIndexed { idx, photo ->
-                            if (!canReadUri(appContext, photo.uri) && idx < plan.cells.size) {
-                                val cell = plan.cells[idx]
-                                val cx = cell.contentBounds.left.toInt().coerceIn(0, a4Bitmap.width - 1)
-                                val cy = cell.contentBounds.top.toInt().coerceIn(0, a4Bitmap.height - 1)
-                                val cw = cell.contentBounds.width.toInt().coerceIn(1, a4Bitmap.width - cx)
-                                val ch = cell.contentBounds.height.toInt().coerceIn(1, a4Bitmap.height - cy)
-                                val cellBitmap = Bitmap.createBitmap(a4Bitmap, cx, cy, cw, ch)
-                                val targetFile = File(photosDir, "${photo.id}.jpg")
-                                FileOutputStream(targetFile).use { out ->
-                                    cellBitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+            } else report
+            val missing = loadedPhotos.indices.filter { !canReadUri(appContext, loadedPhotos[it].uri) }
+            val sheetsOnly = loadedPhotos.isEmpty()
+            if (backup != null && (missing.isNotEmpty() || sheetsOnly)) {
+                val pageSize = if (settings == null) maxOf(1, loadedPhotos.size) else options.perPage
+                val oldGrid = (settings?.optInt("renderVersion") ?: 0) < 2
+                fun recover(index: Int, page: Bitmap) {
+                    if (sheetsOnly) {
+                        val uri = storeRecovered(page, photosDir)
+                        loadedPhotos.add(PhotoItem(uri = uri, width = page.width, height = page.height,
+                            orderIndex = index))
+                        return
+                    }
+                    val start = index * pageSize
+                    if (start >= loadedPhotos.size) return
+                    val items = loadedPhotos.subList(start, minOf(start + pageSize, loadedPhotos.size))
+                    val unit = page.width / 595f
+                    val header = (options.lines.size * 21 * unit).toInt()
+                    val plan = A4LayoutCalculator.computeLayout(items.map { it.aspectRatio },
+                        page.width, page.height - header,
+                        if (settings == null) 60f else 20 * unit,
+                        if (settings == null) 24f else 9 * unit,
+                        preset ?: LayoutPreset.JUSTIFIED, legacyGrid = oldGrid)
+                    items.forEachIndexed { slot, item ->
+                        if (start + slot !in missing || canReadUri(appContext, item.uri)) return@forEachIndexed
+                        val rect = plan.cells[slot].contentBounds
+                        val x = rect.left.toInt().coerceIn(0, page.width - 1)
+                        val y = (header + rect.top.toInt()).coerceIn(0, page.height - 1)
+                        val w = rect.width.toInt().coerceIn(1, page.width - x)
+                        val h = rect.height.toInt().coerceIn(1, page.height - y)
+                        val crop = Bitmap.createBitmap(page, x, y, w, h)
+                        try {
+                            items[slot] = item.copy(uriString = storeRecovered(crop, photosDir).toString(),
+                                width = w, height = h)
+                        } finally { if (crop !== page) crop.recycle() }
+                    }
+                }
+                val pdf = File(backup.pdfPath)
+                if (pdf.isFile) {
+                    try {
+                        android.os.ParcelFileDescriptor.open(pdf, android.os.ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+                            android.graphics.pdf.PdfRenderer(fd).use { renderer ->
+                                for (index in 0 until renderer.pageCount) {
+                                    ensureActive()
+                                    if (!sheetsOnly && missing.none { it / pageSize == index }) continue
+                                    try {
+                                        renderer.openPage(index).use { sheet ->
+                                            val bitmap = Bitmap.createBitmap(2024, 2863, Bitmap.Config.ARGB_8888)
+                                            try {
+                                                bitmap.eraseColor(android.graphics.Color.WHITE)
+                                                sheet.render(bitmap, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                                                recover(index, bitmap)
+                                            } finally { bitmap.recycle() }
+                                        }
+                                    } catch (e: Exception) {
+                                        android.util.Log.w("ReportRecovery", "Could not restore page $index", e)
+                                    }
                                 }
-                                cellBitmap.recycle()
-                                loadedPhotos[idx] = photo.copy(
-                                    uriString = Uri.fromFile(targetFile).toString(),
-                                    width = cw,
-                                    height = ch
-                                )
                             }
                         }
-                        a4Bitmap.recycle()
-
-                        // Update database with permanent local URIs
-                        val updatedJson = serializePhotosToJson(loadedPhotos)
-                        val db = ReportDatabase.getInstance(appContext)
-                        db.updatePhotosJson(report.id, updatedJson)
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { android.util.Log.w("ReportRecovery", "PDF unavailable", e) }
+                }
+                if (loadedPhotos.isEmpty() || loadedPhotos.take(pageSize).any { !canReadUri(appContext, it.uri) }) {
+                    backup.imagePath?.let { path ->
+                        runCatching {
+                            BitmapFactory.decodeFile(path)?.let { cover ->
+                                try { recover(0, cover) } finally { cover.recycle() }
+                            }
+                        }
                     }
-                } catch (e: Exception) {
-                    e.printStackTrace()
                 }
             }
-
+            val recovered = missing.count { canReadUri(appContext, loadedPhotos[it].uri) }
+            if (sheetsOnly) options = ReportOptions(perPage = 1, sortOrder = PhotoSortOrder.NONE)
+            loadedPhotos.removeAll { !canReadUri(appContext, it.uri) }
+            // Retry missing dates in older drafts without overwriting user corrections.
+            for ((index, photo) in loadedPhotos.withIndex()) {
+                if (sheetsOnly || photo.dateMillis != null) continue
+                val result = DateExtractor.extract(appContext, photo.uri)
+                val date = result.dateMillis ?: continue
+                loadedPhotos[index] = photo.copy(dateMillis = date,
+                    dateDisplay = PhotoItem.formatDateDisplay(date), dateSource = result.source)
+            }
             if (loadedPhotos.isNotEmpty()) {
-                val plan = A4LayoutCalculator.computeLayout(
-                    loadedPhotos.map { it.aspectRatio },
-                    preset = _uiState.value.layoutPreset
-                )
-                val pdfFile = File(report.pdfPath).takeIf { it.exists() }
-                val imgFile = report.imagePath?.let { File(it).takeIf { f -> f.exists() } }
-
-                _uiState.update {
-                    it.copy(
-                        photos = loadedPhotos,
-                        a4Plan = plan,
-                        generatedPdfFile = pdfFile,
-                        generatedImageFile = imgFile,
-                        isLoading = false,
-                        loadingMessage = ""
-                    )
-                }
-
-                // If PDF was cleared from cache, regenerate in background
-                if (pdfFile == null || !pdfFile.exists()) {
-                    generateA4Files(context.applicationContext)
+                val layout = preset ?: _uiState.value.layoutPreset
+                val sortedPhotos = ChronologicalSorter.sort(loadedPhotos, options.sortOrder)
+                val plan = A4LayoutCalculator.computeLayout(sortedPhotos.map { it.aspectRatio }, preset = layout)
+                withContext(Dispatchers.Main) {
+                    newSession()
+                    val savedId = settings?.optString("reportId").orEmpty()
+                    if (!sheetsOnly && missing.isEmpty() && loadedPhotos.size == report.photoCount && savedId.isNotBlank() &&
+                        (savedId == report.id || report.id == "draft")) session = savedId
+                    _uiState.update { it.copy(photos = sortedPhotos, a4Plan = plan, layoutPreset = layout,
+                        options = options, exportQuality = quality ?: ExportQuality.COMPRESSED, isLoading = false, loadingMessage = "",
+                        snackbarMessage = when {
+                            sheetsOnly -> if (it.isHindi) "पुराने पेज इमेज के रूप में खुले" else "Restored available pages as images"
+                            loadedPhotos.size < report.photoCount -> if (it.isHindi) "कुछ फोटो नहीं मिलीं" else "Some photos could not be restored"
+                            recovered > 0 -> if (it.isHindi) "$recovered फोटो रिपोर्ट से वापस मिलीं" else "Recovered $recovered photos from the report"
+                            else -> null
+                        }) }
+                    generateA4Files(appContext)
                 }
             } else {
                 _uiState.update {
                     it.copy(
                         isLoading = false,
                         loadingMessage = "",
-                        snackbarMessage = "No photos found in this report"
+                        snackbarMessage = if (it.isHindi) "इस रिपोर्ट में फोटो नहीं मिलीं" else "No photos found in this report"
                     )
                 }
             }
         }
     }
 
+    private var opened = false
     fun loadSavedReports(context: Context) {
-        viewModelScope.launch {
+        if (opened) return
+        opened = true
+        viewModelScope.launch(Dispatchers.IO) {
             val db = ReportDatabase.getInstance(context.applicationContext)
             val list = db.getAllReports()
-            _uiState.update { it.copy(savedReports = list) }
+            val app = context.applicationContext
+            withContext(Dispatchers.IO) {
+                val data = app.getSharedPreferences("draft", Context.MODE_PRIVATE).getString("photos", "[]") ?: "[]"
+                val count = runCatching { JSONArray(data).length() }.getOrDefault(0)
+                val draft = if (count == 0) null else ReportRecord(id = "draft", title = "Draft",
+                    photoCount = count, pdfPath = "", photosJson = data)
+                _uiState.update { it.copy(savedReports = list, draft = if (it.photos.isEmpty()) draft else null) }
+                // Only prune old generated outputs. Keep every referenced file and all source images.
+                val kept = list.flatMap { listOfNotNull(it.pdfPath, it.imagePath) }.toMutableSet()
+                // Skip photo pruning if even one legacy record cannot be interpreted.
+                val canPrune = runCatching {
+                    for (raw in list.map { it.photosJson } + data) {
+                        val arr = JSONArray(requireNotNull(raw))
+                        for (index in 0 until arr.length()) {
+                            val item = arr.getJSONObject(index)
+                            Uri.parse(item.getString("uri")).path?.let { kept.add(it) }
+                            kept.add(File(app.filesDir, "report_photos/${item.getString("id")}.jpg").path)
+                        }
+                    }
+                }.isSuccess
+                val cutoff = System.currentTimeMillis() - 48L * 3600000
+                if (canPrune) {
+                    for (folder in listOf("report_photos", "cropped_photos")) {
+                        File(app.filesDir, folder).listFiles()?.filter {
+                            it.isFile && it.lastModified() < cutoff && it.path !in kept
+                        }?.forEach { it.delete() }
+                    }
+                }
+                for (dir in listOf(File(app.filesDir, "reports"), File(app.cacheDir, "generated_reports"))) {
+                    dir.listFiles()?.filter { it.isFile && it.name.startsWith("Poshan_Report_") &&
+                        it.lastModified() < cutoff && it.path !in kept }?.forEach { it.delete() }
+                }
+            }
         }
     }
 
     fun deleteSavedReport(context: Context, reportId: String) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val db = ReportDatabase.getInstance(context.applicationContext)
             db.deleteReport(reportId)
             val list = db.getAllReports()
             _uiState.update {
                 it.copy(
                     savedReports = list,
-                    snackbarMessage = "रिपोर्ट हटा दी गई"
+                    snackbarMessage = PoshanStrings.deleteConfirm(it.isHindi)
                 )
             }
         }

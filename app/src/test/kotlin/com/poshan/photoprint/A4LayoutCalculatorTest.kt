@@ -21,7 +21,7 @@ class A4LayoutCalculatorTest {
     }
 
     @Test
-    fun testThreePhotosLayout_R1C1_R1C2_R2C1() {
+    fun testThreePhotosLayout_centresLastPhoto() {
         val aspectRatios = listOf(1.33f, 0.75f, 1.33f)
         val plan = A4LayoutCalculator.computeLayout(
             photoAspectRatios = aspectRatios,
@@ -45,7 +45,7 @@ class A4LayoutCalculatorTest {
         assertTrue(cell0.cellBounds.right < cell1.cellBounds.left)
 
         // R1C1 and R2C1 are on Column 1 (same left coordinate)
-        assertEquals(cell0.cellBounds.left, cell2.cellBounds.left, 0.01f)
+        assertEquals(plan.pageWidth.toFloat(), cell2.cellBounds.left + cell2.cellBounds.right, 0.01f)
         // R2C1 is below R1C1
         assertTrue(cell0.cellBounds.bottom < cell2.cellBounds.top)
     }

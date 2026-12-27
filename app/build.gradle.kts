@@ -11,11 +11,31 @@ android {
     applicationId = "com.poshan.photoprint"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 6
+    versionName = "2.1"
+  }
+
+  // Optional smaller offline APKs for direct distribution.
+  if (providers.gradleProperty("compactApks").isPresent) {
+    splits {
+      abi {
+        isEnable = true
+        reset()
+        include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+        isUniversalApk = true
+      }
+    }
+    packaging.jniLibs.useLegacyPackaging = true
   }
 
   buildTypes {
+    create("compact") {
+      initWith(getByName("release"))
+      isMinifyEnabled = true
+      isShrinkResources = true
+      signingConfig = signingConfigs.getByName("debug")
+      matchingFallbacks += "release"
+    }
     release {
       isMinifyEnabled = true
       isShrinkResources = true

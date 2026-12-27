@@ -1,6 +1,8 @@
 package com.poshan.photoprint.core.generator
 
 import android.content.Context
+import com.poshan.photoprint.core.model.ReportOptions
+import kotlinx.coroutines.ensureActive
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -28,9 +30,19 @@ data class CompressedJpegImage(
     val jpegBytes: ByteArray
 )
 
-enum class ExportQuality(val labelEn: String, val labelHi: String, val multiplier: Float, val jpegQuality: Int) {
-    WHATSAPP("WhatsApp (<400 KB)", "व्हाट्सएप (<400 KB)", 1.6f, 75),
-    HQ_PRINT("HQ Print (300 DPI)", "प्रिंट क्वालिटी (HQ)", 2.8f, 88)
+enum class ExportQuality(val labelEn: String, val labelHi: String, val multiplier: Float,
+                         val jpegQuality: Int, val targetBytes: Int) {
+    COMPRESSED("Compressed (up to 2 MB)", "कंप्रेस्ड (2 MB तक)", 300f / 72f, 97, 2_000_000),
+    ORIGINAL("Original quality (no size limit)", "मूल गुणवत्ता (आकार सीमा नहीं)", 300f / 72f, 100, 0);
+
+    companion object {
+        // Accept reports saved by older versions without reusing their old PDF cache.
+        fun fromSaved(name: String?): ExportQuality? = when (name) {
+            "KB200", "KB500", "LOW", "BALANCED", "WHATSAPP", "MB1" -> COMPRESSED
+            "HQ_PRINT" -> ORIGINAL
+            else -> entries.find { it.name == name }
+        }
+    }
 }
 
 object A4PdfGenerator {
@@ -39,78 +51,169 @@ object A4PdfGenerator {
     const val A4_WIDTH_POINTS = 595.28f
     const val A4_HEIGHT_POINTS = 841.89f
 
-    /**
-     * Generates an ultra-compact (<600 KB in WhatsApp mode, or high-res in HQ Print mode),
-     * sharp A4 PDF document embedding JPEG streams directly via native PDF /DCTDecode compression (ISO 32000-1).
-     */
-    suspend fun generatePdf(
-        context: Context,
-        photos: List<PhotoItem>,
-        outputFile: File,
-        quality: ExportQuality = ExportQuality.WHATSAPP,
-        preset: LayoutPreset = LayoutPreset.JUSTIFIED,
-        pageWidthPt: Float = A4_WIDTH_POINTS,
-        pageHeightPt: Float = A4_HEIGHT_POINTS,
-        onProgress: ((current: Int, total: Int) -> Unit)? = null
-    ): File = withContext(Dispatchers.IO) {
-        if (outputFile.exists()) {
-            outputFile.delete()
-        }
-        outputFile.parentFile?.mkdirs()
-
-        val aspectRatios = photos.map { it.aspectRatio }
-        // Compute layout in PDF points: margin 28 pt, gap 10 pt
-        val layoutPlan = A4LayoutCalculator.computeLayout(
-            photoAspectRatios = aspectRatios,
-            pageWidth = pageWidthPt.roundToInt(),
-            pageHeight = pageHeightPt.roundToInt(),
-            marginPx = 28f,
-            gapPx = 10f,
-            preset = preset
-        )
-
-        val compressedImages = mutableListOf<CompressedJpegImage>()
-
-        photos.forEachIndexed { index, photoItem ->
-            val cell = if (index < layoutPlan.cells.size) layoutPlan.cells[index] else null
-            val mult = quality.multiplier
-            val targetW = cell?.let { (it.contentBounds.width * mult).roundToInt().coerceAtLeast(600) } ?: 800
-            val targetH = cell?.let { (it.contentBounds.height * mult).roundToInt().coerceAtLeast(600) } ?: 800
-
-            val bitmap = loadOptimizedBitmap(
-                context = context,
-                photo = photoItem,
-                targetWidth = targetW,
-                targetHeight = targetH
-            )
-
-            if (bitmap != null) {
-                val bos = ByteArrayOutputStream()
-                bitmap.compress(Bitmap.CompressFormat.JPEG, quality.jpegQuality, bos)
-                val jpegBytes = bos.toByteArray()
-                compressedImages.add(
-                    CompressedJpegImage(
-                        width = bitmap.width,
-                        height = bitmap.height,
-                        jpegBytes = jpegBytes
-                    )
-                )
-                bitmap.recycle()
+    private suspend fun renderPage(context: Context, photos: List<PhotoItem>, i: Int,
+        pageCount: Int, options: ReportOptions, preset: LayoutPreset, width: Int, ratio: Float): Bitmap {
+        val height = (width * ratio).roundToInt()
+        val page = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(page)
+            canvas.drawColor(Color.WHITE)
+            val ink = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            val unit = width / 595f
+            val header = options.lines.size * 21f * unit
+            ink.textAlign = Paint.Align.CENTER
+            options.lines.forEachIndexed { line, value ->
+                ink.textSize = (if (line == 0) 16f else 13f) * unit
+                ink.textScaleX = 1f
+                ink.textScaleX = minOf(1f, width * .91f / ink.measureText(value).coerceAtLeast(1f))
+                canvas.drawText(value, width / 2f, (28 + 21 * line) * unit, ink)
             }
-            onProgress?.invoke(index + 1, photos.size)
+            ink.textScaleX = 1f
+            ink.textSize = 11 * unit
+            if (pageCount > 1) canvas.drawText("${i+1} / ${pageCount}", width / 2f, height - 8 * unit, ink)
+            val plan = A4LayoutCalculator.computeLayout(photos.map { it.aspectRatio },
+                width, (height - header).roundToInt(), 20 * unit, 9 * unit, preset)
+            canvas.translate(0f, header)
+            photos.forEachIndexed { j, item ->
+                kotlin.coroutines.coroutineContext.ensureActive()
+                val rect = plan.cells[j].contentBounds.toAndroidRectF()
+                val image = requireNotNull(loadOptimizedBitmap(context, item,
+                    rect.width().roundToInt(), rect.height().roundToInt()))
+                try { canvas.drawBitmap(image, null, rect, ink) } finally { image.recycle() }
+            }
+            return page
+        } catch (error: Throwable) {
+            page.recycle()
+            throw error
         }
+    }
 
-        FileOutputStream(outputFile).use { fos ->
-            writePdfStream(
-                pageWidthPt = pageWidthPt,
-                pageHeightPt = pageHeightPt,
-                images = compressedImages,
-                cells = layoutPlan.cells,
-                outputStream = fos
-            )
+    internal fun pageName(batch: String, index: Int) =
+        "Poshan_Report_${batch}_${(index + 1).toString().padStart(3, '0')}.jpg"
+
+    // Render directly from sources so the PDF size budget never affects Gallery images.
+    suspend fun exportImages(context: Context, photos: List<PhotoItem>, options: ReportOptions,
+        preset: LayoutPreset, quality: ExportQuality, publish: (File, Int) -> Unit) = withContext(Dispatchers.IO) {
+        val pages = photos.chunked(options.perPage)
+        val batch = System.currentTimeMillis().toString()
+        pages.forEachIndexed { index, items ->
+            ensureActive()
+            val file = File(context.cacheDir, pageName(batch, index))
+            try {
+                val page = renderPage(context, items, index, pages.size, options, preset,
+                    (A4_WIDTH_POINTS * quality.multiplier).roundToInt(), A4_HEIGHT_POINTS / A4_WIDTH_POINTS)
+                try {
+                    file.writeBytes(encode(page, quality, quality.targetBytes).jpegBytes)
+                } finally { page.recycle() }
+                ensureActive()
+                publish(file, index + 1)
+            } finally { file.delete() }
         }
+    }
 
+    internal fun pageBudget(count: Int): Int =
+        ((ExportQuality.COMPRESSED.targetBytes - 2048) / count - 1024).coerceAtLeast(0)
+
+    private suspend fun encode(page: Bitmap, quality: ExportQuality, budget: Int): CompressedJpegImage {
+        val bytes = ByteArrayOutputStream()
+        var scaled = page
+        try {
+            while (true) {
+                var low = 72
+                var high = quality.jpegQuality
+                var q = high
+                var best: ByteArray? = null
+                while (low <= high) {
+                    kotlin.coroutines.coroutineContext.ensureActive()
+                    bytes.reset()
+                    check(scaled.compress(Bitmap.CompressFormat.JPEG, q, bytes))
+                    if (quality == ExportQuality.ORIGINAL || bytes.size() <= budget) {
+                        best = bytes.toByteArray()
+                        low = q + 1
+                    } else {
+                        high = q - 1
+                    }
+                    q = (low + high) / 2
+                }
+                if (best != null) return CompressedJpegImage(scaled.width, scaled.height, best)
+                // Downsample only after exhausting print-friendly JPEG qualities.
+                if (scaled.width <= 720) throw PrintBudgetExceeded()
+                val ratio = kotlin.math.sqrt(budget.toDouble() / bytes.size()).coerceIn(.45, .94)
+                val width = (scaled.width * ratio).roundToInt().coerceAtLeast(720)
+                if (scaled !== page) scaled.recycle()
+                scaled = Bitmap.createScaledBitmap(page, width,
+                    (width * page.height.toFloat() / page.width).roundToInt(), true)
+            }
+        } finally {
+            if (scaled !== page) scaled.recycle()
+        }
+    }
+
+    class PrintBudgetExceeded : Exception()
+
+    // Each JPEG is released before decoding the next sheet. Android Canvas shapes Hindi glyphs.
+    suspend fun generatePdf(
+        context: Context, photos: List<PhotoItem>, outputFile: File,
+        quality: ExportQuality = ExportQuality.COMPRESSED,
+        preset: LayoutPreset = LayoutPreset.JUSTIFIED,
+        pageWidthPt: Float = A4_WIDTH_POINTS, pageHeightPt: Float = A4_HEIGHT_POINTS,
+        options: ReportOptions = ReportOptions(), cover: File? = null,
+        onProgress: ((Int, Int) -> Unit)? = null
+    ): File = withContext(Dispatchers.IO) {
+        require(photos.isNotEmpty())
+        outputFile.parentFile?.mkdirs()
+        val pages = photos.chunked(options.perPage)
+        // Reserve PDF objects, xref and trailer overhead for the entire document.
+        var available = pageBudget(pages.size) * pages.size
+        FileOutputStream(outputFile).buffered().use { stream ->
+            writePages(pageWidthPt, pageHeightPt, pages.size, stream) { i ->
+                ensureActive()
+                val page = renderPage(context, pages[i], i, pages.size, options, preset,
+                    (pageWidthPt * quality.multiplier).roundToInt(), pageHeightPt / pageWidthPt)
+                try {
+                    val image = encode(page, quality, available / (pages.size - i))
+                    available -= image.jpegBytes.size
+                    if (i == 0) cover?.writeBytes(image.jpegBytes)
+                    onProgress?.invoke(i+1, pages.size)
+                    image
+                } finally { page.recycle() }
+            }
+        }
+        if (quality == ExportQuality.COMPRESSED && outputFile.length() > quality.targetBytes)
+            throw PrintBudgetExceeded()
         outputFile
+    }
+
+    internal inline fun writePages(w: Float, h: Float, count: Int, stream: OutputStream,
+                                  imageAt: (Int) -> CompressedJpegImage) {
+        val out = CountingOutputStream(stream)
+        val offsets = LongArray(3 + count * 3)
+        val write: (String) -> Unit = { out.write(it.toByteArray(Charsets.US_ASCII)) }
+        val start: (Int) -> Unit = { offsets[it] = out.bytesWritten; write("$it 0 obj\n") }
+        write("%PDF-1.4\n")
+        start(1)
+        write("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        start(2)
+        val kids = (0 until count).joinToString(" ") { "${3 + 3 * it} 0 R" }
+        write("<< /Type /Pages /Count $count /Kids [$kids] >>\nendobj\n")
+        for (i in 0 until count) {
+            val id = 3 + 3 * i
+            val img = imageAt(i)
+            start(id)
+            write("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $w $h] /Resources << /XObject << /Im1 ${id+1} 0 R >> >> /Contents ${id+2} 0 R >>\nendobj\n")
+            start(id+1)
+            write("<< /Type /XObject /Subtype /Image /Width ${img.width} /Height ${img.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${img.jpegBytes.size} >>\nstream\n")
+            out.write(img.jpegBytes)
+            write("\nendstream\nendobj\n")
+            start(id+2)
+            val draw = "q $w 0 0 $h 0 0 cm /Im1 Do Q\n"
+            write("<< /Length ${draw.length} >>\nstream\n${draw}endstream\nendobj\n")
+        }
+        val xref = out.bytesWritten
+        write("xref\n0 ${offsets.size}\n0000000000 65535 f \n")
+        for (id in 1 until offsets.size) write(String.format(Locale.US, "%010d 00000 n \n", offsets[id]))
+        write("trailer\n<< /Size ${offsets.size} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+        out.flush()
     }
 
     /**
@@ -237,77 +340,6 @@ object A4PdfGenerator {
         countingOut.flush()
     }
 
-    /**
-     * Generates a high-res JPEG image of the A4 layout (for phone Gallery saving).
-     */
-    suspend fun generateImage(
-        context: Context,
-        photos: List<PhotoItem>,
-        outputFile: File,
-        pageWidth: Int = A4LayoutCalculator.A4_WIDTH_COMPRESSED,
-        pageHeight: Int = A4LayoutCalculator.A4_HEIGHT_COMPRESSED,
-        preset: LayoutPreset = LayoutPreset.JUSTIFIED
-    ): File = withContext(Dispatchers.IO) {
-        if (outputFile.exists()) {
-            outputFile.delete()
-        }
-        outputFile.parentFile?.mkdirs()
-
-        val aspectRatios = photos.map { it.aspectRatio }
-        val layoutPlan = A4LayoutCalculator.computeLayout(
-            photoAspectRatios = aspectRatios,
-            pageWidth = pageWidth,
-            pageHeight = pageHeight,
-            marginPx = 35f,
-            gapPx = 14f,
-            preset = preset
-        )
-
-        val bitmap = Bitmap.createBitmap(pageWidth, pageHeight, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        canvas.drawColor(Color.WHITE)
-
-        val paint = Paint().apply {
-            isAntiAlias = true
-            isFilterBitmap = true
-            isDither = true
-        }
-
-        val borderPaint = Paint().apply {
-            color = Color.rgb(220, 224, 230)
-            style = Paint.Style.STROKE
-            strokeWidth = 2f
-            isAntiAlias = true
-        }
-
-        photos.forEachIndexed { index, photoItem ->
-            if (index < layoutPlan.cells.size) {
-                val cell = layoutPlan.cells[index]
-                val targetRect = cell.contentBounds.toAndroidRectF()
-
-                val photoBmp = loadOptimizedBitmap(
-                    context = context,
-                    photo = photoItem,
-                    targetWidth = targetRect.width().toInt(),
-                    targetHeight = targetRect.height().toInt()
-                )
-
-                if (photoBmp != null) {
-                    canvas.drawBitmap(photoBmp, null, targetRect, paint)
-                    canvas.drawRect(targetRect, borderPaint)
-                    photoBmp.recycle()
-                }
-            }
-        }
-
-        FileOutputStream(outputFile).use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
-        }
-        bitmap.recycle()
-
-        outputFile
-    }
-
     private fun loadOptimizedBitmap(
         context: Context,
         photo: PhotoItem,
@@ -333,7 +365,7 @@ object A4PdfGenerator {
 
             val decodeOptions = BitmapFactory.Options().apply {
                 this.inSampleSize = inSampleSize
-                inPreferredConfig = Bitmap.Config.RGB_565
+                inPreferredConfig = Bitmap.Config.ARGB_8888
             }
 
             val decodedBitmap = context.contentResolver.openInputStream(photo.uri)?.use { stream ->
@@ -380,7 +412,7 @@ object A4PdfGenerator {
         }
     }
 
-    private class CountingOutputStream(private val out: OutputStream) : OutputStream() {
+    internal class CountingOutputStream(private val out: OutputStream) : OutputStream() {
         var bytesWritten: Long = 0L
             private set
 

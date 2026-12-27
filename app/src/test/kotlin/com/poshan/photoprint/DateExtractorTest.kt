@@ -5,6 +5,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.poshan.photoprint.core.model.*
+import com.poshan.photoprint.core.sorter.ChronologicalSorter
 import java.util.Calendar
 
 class DateExtractorTest {
@@ -113,5 +115,28 @@ class DateExtractorTest {
         assertEquals(6, cal2.get(Calendar.DAY_OF_MONTH))
         assertEquals(9, cal2.get(Calendar.HOUR_OF_DAY))
         assertEquals(18, cal2.get(Calendar.MINUTE))
+    }
+
+    @Test
+    fun decemberBannersSortByStampInBothDirections() {
+        val photos = listOf("26/12/2026 11:29", "O1／12／2O26 11:29",
+            "07/12/202611:01", "15/12/2026 10:52").mapIndexed { index, stamp ->
+            PhotoItem(uriString = "$index", dateMillis =
+                DateExtractor.parseDateAndTimeFromText("$stamp AM GMT +05:30")!!)
+        }
+        fun days(order: PhotoSortOrder) = ChronologicalSorter.sort(photos, order).map {
+            Calendar.getInstance().apply { timeInMillis = it.dateMillis!! }.get(Calendar.DAY_OF_MONTH)
+        }
+        assertEquals(listOf(1, 7, 15, 26), days(ReportOptions().sortOrder))
+        assertEquals(listOf(26, 15, 7, 1), days(PhotoSortOrder.DESCENDING))
+        assertEquals(listOf(26, 1, 7, 15), days(PhotoSortOrder.NONE))
+    }
+
+    @Test
+    fun fileNameFallbackAndInvalidDates() {
+        assertEquals(DateExtractor.parseDateAndTimeFromText("26/12/2026 11:29:00")!!,
+            DateExtractor.parseDateFromFileName("IMG_20261226_112900.jpg"))
+        assertEquals(null, DateExtractor.parseDateAndTimeFromText("31/02/2026 11:29 AM"))
+        assertEquals(null, DateExtractor.parseDateAndTimeFromText("Lat 24.979 Long 87.772 GMT +05:30"))
     }
 }

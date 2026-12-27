@@ -8,6 +8,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.runtime.SideEffect
+import androidx.core.view.WindowCompat
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.mutableStateOf
@@ -26,7 +31,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null || savedInstanceState.getBoolean("pendingShare")) handleIncomingIntent(intent)
 
         setContent {
             val viewModel: PoshanViewModel = viewModel()
@@ -37,17 +42,28 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    MainNavigation(
-                        sharedUris = sharedUrisState.value,
-                        viewModel = viewModel
-                    )
+                    SideEffect {
+                        val bars = WindowCompat.getInsetsController(window, window.decorView)
+                        bars.isAppearanceLightStatusBars = !uiState.isDarkTheme
+                        if (Build.VERSION.SDK_INT >= 26) bars.isAppearanceLightNavigationBars = !uiState.isDarkTheme
+                    }
+                    Box(Modifier.fillMaxSize().safeDrawingPadding().clipToBounds()) {
+                        MainNavigation(sharedUris = sharedUrisState.value, viewModel = viewModel,
+                            onConsumed = { sharedUrisState.value = emptyList() })
+                    }
                 }
             }
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("pendingShare", sharedUrisState.value.isNotEmpty())
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingIntent(intent)
     }
 

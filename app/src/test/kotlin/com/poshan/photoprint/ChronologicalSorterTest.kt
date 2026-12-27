@@ -1,6 +1,7 @@
 package com.poshan.photoprint
 
 import com.poshan.photoprint.core.model.PhotoItem
+import com.poshan.photoprint.core.model.PhotoSortOrder
 import com.poshan.photoprint.core.sorter.ChronologicalSorter
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -52,6 +53,25 @@ class ChronologicalSorterTest {
         assertEquals(1, sorted[1].orderIndex)
         assertEquals(2, sorted[2].orderIndex)
         assertEquals(3, sorted[3].orderIndex)
+    }
+
+    @Test
+    fun testAddingPhotosUsesSelectedSortOrder() {
+        fun photo(id: String, date: Long?, index: Int) =
+            PhotoItem(id = id, uriString = "content://dummy/$id", dateMillis = date, orderIndex = index)
+        val existing = listOf(photo("old", 2000L, 0), photo("new", 4000L, 1), photo("unknown1", null, 2))
+        val added = existing + listOf(photo("earliest", 1000L, 3), photo("middle", 3000L, 4),
+            photo("unknown2", null, 5), photo("same", 4000L, 6))
+
+        val ascending = ChronologicalSorter.sort(added, PhotoSortOrder.ASCENDING)
+        assertEquals(listOf("earliest", "old", "middle", "new", "same", "unknown1", "unknown2"), ascending.map { it.id })
+        val descending = ChronologicalSorter.sort(added, PhotoSortOrder.DESCENDING)
+        assertEquals(listOf("new", "same", "middle", "old", "earliest", "unknown1", "unknown2"), descending.map { it.id })
+        val none = ChronologicalSorter.sort(added, PhotoSortOrder.NONE)
+        assertEquals(added.map { it.id }, none.map { it.id })
+        listOf(ascending, descending, none).forEach { result ->
+            assertEquals(added.indices.toList(), result.map { it.orderIndex })
+        }
     }
 
     @Test

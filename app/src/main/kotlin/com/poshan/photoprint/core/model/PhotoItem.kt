@@ -55,19 +55,19 @@ data class PhotoItem(
 
     companion object {
         fun formatDateDisplay(millis: Long?): String {
-            if (millis == null || millis <= 0) return "तारीख अज्ञात / Unknown Date"
+            if (millis == null) return "तारीख अज्ञात / Unknown Date"
             val sdf = SimpleDateFormat("dd/MM/yyyy hh:mm a", Locale.getDefault())
             return sdf.format(Date(millis))
         }
 
         fun formatDateOnly(millis: Long?): String {
-            if (millis == null || millis <= 0) return "तारीख अज्ञात"
+            if (millis == null) return "तारीख अज्ञात"
             val sdf = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault())
             return sdf.format(Date(millis))
         }
 
         fun formatCompactDate(millis: Long?): String {
-            if (millis == null || millis <= 0) return "तारीख अज्ञात"
+            if (millis == null) return "तारीख अज्ञात"
             val sdf = SimpleDateFormat("dd/MM/yy hh:mm a", Locale.getDefault())
             return sdf.format(Date(millis))
         }

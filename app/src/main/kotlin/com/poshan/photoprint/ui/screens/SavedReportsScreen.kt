@@ -1,5 +1,12 @@
 package com.poshan.photoprint.ui.screens
 
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -13,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -60,6 +68,18 @@ import com.poshan.photoprint.core.export.ExportHelper
 import com.poshan.photoprint.core.model.ReportRecord
 import com.poshan.photoprint.ui.PoshanStrings
 import java.io.File
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.runtime.saveable.rememberSaveable
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private fun ReportRecord.month(hi: Boolean) =
+    SimpleDateFormat("MMMM yyyy", if (hi) Locale.forLanguageTag("hi-IN") else Locale.ENGLISH).format(Date(createdAtMillis))
+
+private fun ReportRecord.name(hi: Boolean) =
+    if (title.isBlank() || title.matches(Regex("[A-Za-z]+ [0-9]{4} Report .*"))) month(hi) else title
+
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -71,6 +91,13 @@ fun SavedReportsScreen(
     onDeleteReport: (String) -> Unit
 ) {
     val context = LocalContext.current
+    var query by rememberSaveable { mutableStateOf("") }
+    var newest by rememberSaveable { mutableStateOf(true) }
+    val matches = remember(reports, query, newest, isHindi) {
+        val ordered = if (newest) reports else reports.asReversed()
+        ordered.filter { ("${it.name(isHindi)} ${it.month(isHindi)} ${it.formattedDate}").contains(query.trim(), true) }
+            .groupBy { it.month(isHindi) }
+    }
     var reportToDelete by remember { mutableStateOf<ReportRecord?>(null) }
 
     Scaffold(
@@ -80,13 +107,9 @@ fun SavedReportsScreen(
                     Column {
                         Text(
                             text = PoshanStrings.savedReportsTitle(isHindi),
+                            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                             fontWeight = FontWeight.Bold,
                             fontSize = 18.sp
-                        )
-                        Text(
-                            text = if (isHindi) "कुल ${reports.size} रिपोर्ट्स सुरक्षित हैं" else "${reports.size} reports saved",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                         )
                     }
                 },
@@ -94,7 +117,7 @@ fun SavedReportsScreen(
                     IconButton(onClick = onBack) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back"
+                            contentDescription = if (isHindi) "वापस" else "Back"
                         )
                     }
                 },
@@ -114,6 +137,7 @@ fun SavedReportsScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
@@ -130,7 +154,7 @@ fun SavedReportsScreen(
                             imageVector = Icons.Default.Description,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(48.dp)
                         )
                     }
 
@@ -163,22 +187,22 @@ fun SavedReportsScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
+                    .then(Modifier.wrapContentWidth().widthIn(max = 900.dp).fillMaxWidth())
                     .padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 item {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = if (isHindi)
-                            "यहाँ से आप पुरानी रिपोर्ट सीधे WhatsApp पर भेज सकते हैं या प्रिंट कर सकते हैं:"
-                        else
-                            "Re-share or print any previous monthly reports directly:",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text(if (isHindi) "नाम या महीने से खोजें" else "Find by name or month") })
+                    TextButton({ newest = !newest }) {
+                        Text(if (newest) (if (isHindi) "नई रिपोर्ट पहले ↓" else "Newest first ↓")
+                            else (if (isHindi) "पुरानी रिपोर्ट पहले ↑" else "Oldest first ↑"), fontSize = 16.sp)
+                    }
+                    if (matches.isEmpty()) Text(if (isHindi) "रिपोर्ट नहीं मिली" else "No matching reports")
                 }
-
-                items(reports, key = { it.id }) { report ->
+                matches.forEach { (month, group) ->
+                    item(key = "month-$month") { Text(month, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+                    items(group, key = { it.id }) { report ->
                     SavedReportCard(
                         report = report,
                         isHindi = isHindi,
@@ -187,12 +211,13 @@ fun SavedReportsScreen(
                             ExportHelper.shareToWhatsApp(context, File(report.pdfPath))
                         },
                         onPrint = {
-                            ExportHelper.printDocument(context, File(report.pdfPath), report.displayTitle)
+                            ExportHelper.printDocument(context, File(report.pdfPath), report.name(isHindi))
                         },
                         onDelete = { reportToDelete = report }
                     )
                 }
 
+                }
                 item {
                     Spacer(modifier = Modifier.height(16.dp))
                 }
@@ -213,9 +238,9 @@ fun SavedReportsScreen(
             text = {
                 Text(
                     text = if (isHindi)
-                        "क्या आप वाकई '${report.displayTitle}' को हटाना चाहते हैं? यह फाइल हमेशा के लिए हटा दी जाएगी।"
+                        "क्या आप वाकई '${report.name(isHindi)}' को हटाना चाहते हैं? यह फाइल हमेशा के लिए हटा दी जाएगी।"
                     else
-                        "Are you sure you want to delete '${report.displayTitle}'? This action cannot be undone."
+                        "Are you sure you want to delete '${report.name(isHindi)}'? This action cannot be undone."
                 )
             },
             confirmButton = {
@@ -267,7 +292,7 @@ private fun SavedReportCard(
             // Thumbnail or Document Icon (Tappable to Edit)
             Box(
                 modifier = Modifier
-                    .size(80.dp)
+                    .size(60.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(Color.White),
                 contentAlignment = Alignment.Center
@@ -284,7 +309,7 @@ private fun SavedReportCard(
                         imageVector = Icons.Default.Description,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.size(48.dp)
                     )
                 }
             }
@@ -297,14 +322,15 @@ private fun SavedReportCard(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
-                    text = report.displayTitle,
+                    text = report.name(isHindi),
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
                 )
 
                 Text(
-                    text = "${report.photoCount} Photos • ${report.formattedDate}",
-                    fontSize = 12.sp,
+                    text = "${report.photoCount} ${if (isHindi) "फोटो" else "photos"} • " +
+                        SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.ENGLISH).format(Date(report.createdAtMillis)),
+                    fontSize = 15.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
@@ -312,50 +338,51 @@ private fun SavedReportCard(
 
                 // Actions Row
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     // Open / Edit Report in Main Mode
                     FilledTonalIconButton(
                         onClick = onOpenReport,
-                        modifier = Modifier.size(36.dp),
+                        modifier = Modifier.size(48.dp),
                         colors = IconButtonDefaults.filledTonalIconButtonColors(
                             containerColor = MaterialTheme.colorScheme.primaryContainer,
                             contentColor = MaterialTheme.colorScheme.onPrimaryContainer
                         )
                     ) {
-                        Icon(imageVector = Icons.Default.Edit, contentDescription = "Edit Report", modifier = Modifier.size(18.dp))
+                        Icon(imageVector = Icons.Default.Edit, contentDescription = if (isHindi) "रिपोर्ट बदलें" else "Edit Report", modifier = Modifier.size(18.dp))
                     }
 
                     // WhatsApp Share
                     FilledTonalIconButton(
                         onClick = onShareWhatsApp,
-                        modifier = Modifier.size(36.dp),
+                        modifier = Modifier.size(48.dp),
                         colors = IconButtonDefaults.filledTonalIconButtonColors(
                             containerColor = Color(0xFF25D366).copy(alpha = 0.2f),
                             contentColor = Color(0xFF1B8A44)
                         )
                     ) {
-                        Icon(imageVector = Icons.Default.Share, contentDescription = "WhatsApp", modifier = Modifier.size(18.dp))
+                        Icon(imageVector = Icons.Default.Share, contentDescription = if (isHindi) "व्हाट्सएप" else "WhatsApp", modifier = Modifier.size(18.dp))
                     }
 
                     // Print
                     FilledTonalIconButton(
                         onClick = onPrint,
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
-                        Icon(imageVector = Icons.Default.Print, contentDescription = "Print", modifier = Modifier.size(18.dp))
+                        Icon(imageVector = Icons.Default.Print, contentDescription = if (isHindi) "प्रिंट करें" else "Print", modifier = Modifier.size(18.dp))
                     }
 
                     // Delete
                     FilledTonalIconButton(
                         onClick = onDelete,
-                        modifier = Modifier.size(36.dp),
+                        modifier = Modifier.size(48.dp),
                         colors = IconButtonDefaults.filledTonalIconButtonColors(
                             containerColor = MaterialTheme.colorScheme.errorContainer,
                             contentColor = MaterialTheme.colorScheme.onErrorContainer
                         )
                     ) {
-                        Icon(imageVector = Icons.Default.Delete, contentDescription = "Delete", modifier = Modifier.size(18.dp))
+                        Icon(imageVector = Icons.Default.Delete, contentDescription = if (isHindi) "हटाएँ" else "Delete", modifier = Modifier.size(18.dp))
                     }
                 }
             }

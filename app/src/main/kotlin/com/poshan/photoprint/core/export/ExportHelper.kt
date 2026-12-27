@@ -24,13 +24,15 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 
 object ExportHelper {
+    private fun label(context: Context, hi: String, en: String) =
+        if (context.getSharedPreferences("poshan_prefs", Context.MODE_PRIVATE).getBoolean("is_hindi", true)) hi else en
 
     /**
      * 1-Tap direct share of A4 PDF to WhatsApp (or WhatsApp Business) for CDPO/Supervisor.
      */
     fun shareToWhatsApp(context: Context, pdfFile: File) {
         if (!pdfFile.exists()) {
-            Toast.makeText(context, "PDF फाइल नहीं मिली", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, label(context, "PDF फाइल नहीं मिली", "PDF not found"), Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -44,7 +46,7 @@ object ExportHelper {
         val waIntent = Intent(Intent.ACTION_SEND).apply {
             type = "application/pdf"
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_TEXT, "आँगनबाड़ी केंद्र मासिक A4 फोटो रिपोर्ट (Poshan Photo Print)")
+            putExtra(Intent.EXTRA_TEXT, label(context, "आँगनवाड़ी केंद्र की फोटो रिपोर्ट", "Anganwadi photo report"))
             setPackage("com.whatsapp")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
@@ -58,7 +60,7 @@ object ExportHelper {
         val waBusinessIntent = Intent(Intent.ACTION_SEND).apply {
             type = "application/pdf"
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_TEXT, "आँगनबाड़ी केंद्र मासिक A4 फोटो रिपोर्ट (Poshan Photo Print)")
+            putExtra(Intent.EXTRA_TEXT, label(context, "आँगनवाड़ी केंद्र की फोटो रिपोर्ट", "Anganwadi photo report"))
             setPackage("com.whatsapp.w4b")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
@@ -74,7 +76,11 @@ object ExportHelper {
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(shareIntent, "A4 PDF रिपोर्ट शेयर करें"))
+        try {
+            context.startActivity(Intent.createChooser(shareIntent, label(context, "रिपोर्ट भेजें", "Share PDF")))
+        } catch (_: android.content.ActivityNotFoundException) {
+            Toast.makeText(context, label(context, "भेजने के लिए ऐप नहीं मिला", "No sharing app found"), Toast.LENGTH_SHORT).show()
+        }
     }
 
     /**
@@ -82,13 +88,13 @@ object ExportHelper {
      */
     fun printDocument(context: Context, pdfFile: File, jobName: String = "Poshan_A4_Report") {
         if (!pdfFile.exists()) {
-            Toast.makeText(context, "प्रिंट करने के लिए PDF नहीं मिली", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, label(context, "प्रिंट करने के लिए PDF नहीं मिली", "PDF not found"), Toast.LENGTH_SHORT).show()
             return
         }
 
         val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager
         if (printManager == null) {
-            Toast.makeText(context, "फोन में प्रिंट सेवा उपलब्ध नहीं है", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, label(context, "फोन में प्रिंट सेवा उपलब्ध नहीं है", "Printing is unavailable"), Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -106,7 +112,7 @@ object ExportHelper {
                 }
                 val info = PrintDocumentInfo.Builder("$jobName.pdf")
                     .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
-                    .setPageCount(1)
+                    .setPageCount(PrintDocumentInfo.PAGE_COUNT_UNKNOWN)
                     .build()
                 callback?.onLayoutFinished(info, true)
             }
@@ -117,6 +123,7 @@ object ExportHelper {
                 cancellationSignal: CancellationSignal?,
                 callback: WriteResultCallback?
             ) {
+                Thread {
                 var input: FileInputStream? = null
                 var output: FileOutputStream? = null
                 try {
@@ -125,6 +132,10 @@ object ExportHelper {
                     val buffer = ByteArray(8192)
                     var bytesRead: Int
                     while (input.read(buffer).also { bytesRead = it } >= 0) {
+                        if (cancellationSignal?.isCanceled == true) {
+                            callback?.onWriteCancelled()
+                            return@Thread
+                        }
                         output.write(buffer, 0, bytesRead)
                     }
                     callback?.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
@@ -134,6 +145,7 @@ object ExportHelper {
                     input?.close()
                     output?.close()
                 }
+                }.start()
             }
         }
 
@@ -201,19 +213,29 @@ object ExportHelper {
             val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             val itemUri = resolver.insert(collection, contentValues) ?: return null
 
-            resolver.openOutputStream(itemUri)?.use { out ->
-                FileInputStream(imageFile).use { it.copyTo(out) }
+            try {
+                checkNotNull(resolver.openOutputStream(itemUri)).use { out ->
+                    imageFile.inputStream().use { check(it.copyTo(out) == imageFile.length()) }
+                }
+                contentValues.clear()
+                contentValues.put(MediaStore.Images.Media.IS_PENDING, 0)
+                check(resolver.update(itemUri, contentValues, null, null) == 1)
+                return itemUri
+            } catch (e: Exception) {
+                resolver.delete(itemUri, null, null)
+                throw e
             }
-
-            contentValues.clear()
-            contentValues.put(MediaStore.Images.Media.IS_PENDING, 0)
-            resolver.update(itemUri, contentValues, null, null)
-            return itemUri
         } else {
             val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
             val subDir = File(picturesDir, "PoshanPhotoPrint").apply { mkdirs() }
             val dest = File(subDir, fileName)
-            imageFile.copyTo(dest, overwrite = true)
+            try {
+                imageFile.copyTo(dest, overwrite = false)
+            } catch (e: java.io.IOException) {
+                if (e !is kotlin.io.FileAlreadyExistsException) dest.delete()
+                throw e
+            }
+            android.media.MediaScannerConnection.scanFile(context, arrayOf(dest.path), arrayOf("image/jpeg"), null)
             return Uri.fromFile(dest)
         }
     }
@@ -255,13 +277,13 @@ object ExportHelper {
                 receiverIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
             )
-            val chooser = Intent.createChooser(intent, "Open PDF", pendingIntent.intentSender).apply {
+            val chooser = Intent.createChooser(intent, label(context, "पीडीएफ खोलें", "Open PDF"), pendingIntent.intentSender).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(chooser)
         } catch (_: Exception) {
-            Toast.makeText(context, "No PDF viewer app found", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, label(context, "पीडीएफ खोलने वाला ऐप नहीं मिला", "No PDF viewer app found"), Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -302,13 +324,13 @@ object ExportHelper {
                 receiverIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
             )
-            val chooser = Intent.createChooser(intent, "Open Image", pendingIntent.intentSender).apply {
+            val chooser = Intent.createChooser(intent, label(context, "फोटो खोलें", "Open Image"), pendingIntent.intentSender).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(chooser)
         } catch (_: Exception) {
-            Toast.makeText(context, "No photo viewer found", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, label(context, "फोटो खोलने वाला ऐप नहीं मिला", "No photo viewer found"), Toast.LENGTH_SHORT).show()
         }
     }
 }

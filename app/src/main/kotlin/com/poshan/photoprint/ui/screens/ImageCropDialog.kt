@@ -1,5 +1,11 @@
 package com.poshan.photoprint.ui.screens
 
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.PaddingValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -112,7 +118,7 @@ fun ImageCropDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
@@ -121,7 +127,7 @@ fun ImageCropDialog(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .systemBarsPadding()
+                    .safeDrawingPadding()
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
@@ -136,13 +142,14 @@ fun ImageCropDialog(
                     IconButton(onClick = onDismiss) {
                         Icon(
                             imageVector = Icons.Default.Close,
-                            contentDescription = "Cancel",
+                            contentDescription = if (isHindi) "रद्द करें" else "Cancel",
                             tint = Color.White
                         )
                     }
 
                     Text(
-                        text = if (isHindi) "फोटो क्रॉप करें (Auto / Manual)" else "Crop Photo",
+                        modifier = Modifier.weight(1f), maxLines = 1,
+                        text = if (isHindi) "फोटो क्रॉप करें" else "Crop Photo",
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
                         fontSize = 17.sp
@@ -155,7 +162,7 @@ fun ImageCropDialog(
                     ) {
                         Icon(
                             imageVector = Icons.Default.RestartAlt,
-                            contentDescription = "Reset",
+                            contentDescription = if (isHindi) "पहले जैसा करें" else "Reset",
                             tint = Color.White
                         )
                     }
@@ -390,7 +397,7 @@ fun ImageCropDialog(
 
                 // Bottom Controls: Auto Crop + Presets + Confirm Button
                 Column(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 144.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     // Presets Row (Auto Crop, 4:3, 1:1)
@@ -400,6 +407,7 @@ fun ImageCropDialog(
                     ) {
                         // Smart Auto Crop Button: Smoothly detects and animates directly to photo boundary
                         FilledTonalButton(
+                            contentPadding = PaddingValues(4.dp),
                             onClick = {
                                 scope.launch {
                                     val detected = withContext(Dispatchers.Default) {
@@ -420,7 +428,7 @@ fun ImageCropDialog(
                             },
                             modifier = Modifier
                                 .weight(1.4f)
-                                .height(46.dp),
+                                .heightIn(min = 48.dp),
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.filledTonalButtonColors(
                                 containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -430,7 +438,7 @@ fun ImageCropDialog(
                             Icon(imageVector = Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = if (isHindi) "स्मार्ट ऑटो" else "Smart Auto",
+                                text = if (isHindi) "ऑटो" else "Auto",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp,
                                 maxLines = 1
@@ -439,12 +447,13 @@ fun ImageCropDialog(
 
                         // 4:3 Preset
                         FilledTonalButton(
+                            contentPadding = PaddingValues(4.dp),
                             onClick = {
                                 animateTo(0.05f, 0.08f, 0.95f, 0.95f)
                             },
                             modifier = Modifier
                                 .weight(0.8f)
-                                .height(46.dp),
+                                .heightIn(min = 48.dp),
                             shape = RoundedCornerShape(10.dp)
                         ) {
                             Text(text = "4:3", fontWeight = FontWeight.Bold, fontSize = 12.sp)
@@ -452,12 +461,13 @@ fun ImageCropDialog(
 
                         // 1:1 Square Preset
                         FilledTonalButton(
+                            contentPadding = PaddingValues(4.dp),
                             onClick = {
                                 animateTo(0.08f, 0.15f, 0.92f, 0.92f)
                             },
                             modifier = Modifier
                                 .weight(0.8f)
-                                .height(46.dp),
+                                .heightIn(min = 48.dp),
                             shape = RoundedCornerShape(10.dp)
                         ) {
                             Text(text = "1:1", fontWeight = FontWeight.Bold, fontSize = 12.sp)
@@ -489,7 +499,7 @@ fun ImageCropDialog(
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(50.dp),
+                            .heightIn(min = 50.dp),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.primary
@@ -505,7 +515,7 @@ fun ImageCropDialog(
                                 Icon(imageVector = Icons.Default.Check, contentDescription = null, modifier = Modifier.size(20.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = if (isHindi) "क्रॉप लागू करें (Apply Crop)" else "Apply Crop",
+                                    text = if (isHindi) "फोटो काटें" else "Apply Crop",
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp
                                 )
@@ -527,11 +537,17 @@ private suspend fun cropAndSaveImage(
     cropRect: RectF
 ): Uri? = withContext(Dispatchers.IO) {
     try {
-        val inputStream = context.contentResolver.openInputStream(photo.uri) ?: return@withContext null
-        val fullBitmap = BitmapFactory.decodeStream(inputStream)
-        inputStream.close()
-
-        if (fullBitmap == null) return@withContext null
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(photo.uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+        val budget = (Runtime.getRuntime().maxMemory() / 32).coerceIn(1_000_000L, 5_000_000L)
+        options.inJustDecodeBounds = false
+        options.inSampleSize = 1
+        while ((options.outWidth / options.inSampleSize).toLong() * (options.outHeight / options.inSampleSize) > budget) {
+            options.inSampleSize *= 2
+        }
+        val fullBitmap = context.contentResolver.openInputStream(photo.uri)?.use {
+            BitmapFactory.decodeStream(it, null, options)
+        } ?: return@withContext null
 
         val rotation = getExifOrientation(context, photo.uri)
         val orientedBitmap = if (rotation != 0) {
@@ -556,15 +572,15 @@ private suspend fun cropAndSaveImage(
 
         val x = (cropRect.left * imgW).roundToInt().coerceIn(0, imgW - 1)
         val y = (cropRect.top * imgH).roundToInt().coerceIn(0, imgH - 1)
-        val w = ((cropRect.right - cropRect.left) * imgW).roundToInt().coerceIn(10, imgW - x)
-        val h = ((cropRect.bottom - cropRect.top) * imgH).roundToInt().coerceIn(10, imgH - y)
+        val w = ((cropRect.right - cropRect.left) * imgW).roundToInt().coerceIn(1, imgW - x)
+        val h = ((cropRect.bottom - cropRect.top) * imgH).roundToInt().coerceIn(1, imgH - y)
 
         val croppedBitmap = Bitmap.createBitmap(orientedBitmap, x, y, w, h)
         if (croppedBitmap != orientedBitmap) {
             orientedBitmap.recycle()
         }
 
-        val cropDir = File(context.cacheDir, "cropped_photos").apply { mkdirs() }
+        val cropDir = File(context.filesDir, "cropped_photos").apply { mkdirs() }
         val outputFile = File(cropDir, "crop_${System.currentTimeMillis()}.jpg")
 
         FileOutputStream(outputFile).use { out ->

@@ -1,6 +1,22 @@
 package com.poshan.photoprint.ui.screens
 
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.automirrored.filled.Redo
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.PaddingValues
 import android.net.Uri
+import com.poshan.photoprint.core.model.ReportOptions
+import com.poshan.photoprint.core.layout.A4LayoutCalculator
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.ui.platform.LocalDensity
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -60,6 +76,8 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.FormatAlignCenter
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Image
@@ -96,6 +114,8 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import com.poshan.photoprint.core.generator.A4PdfGenerator
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -116,7 +136,6 @@ import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import com.poshan.photoprint.core.export.ExportHelper
 import com.poshan.photoprint.core.generator.ExportQuality
-import com.poshan.photoprint.core.model.DateSource
 import com.poshan.photoprint.core.model.PhotoItem
 import com.poshan.photoprint.ui.PoshanStrings
 import com.poshan.photoprint.ui.PoshanUiState
@@ -127,13 +146,16 @@ import kotlin.math.roundToInt
 fun A4PreviewScreen(
     uiState: PoshanUiState,
     onBack: () -> Unit,
+    onRetry: () -> Unit,
+    onConfigure: (ReportOptions, ExportQuality) -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
     onResetSort: () -> Unit,
     onSwapPhotos: (indexA: Int, indexB: Int) -> Unit,
     onReplaceSinglePhoto: (index: Int, uri: Uri) -> Unit,
     onRemovePhoto: (index: Int) -> Unit,
     onAddPhotos: (List<Uri>) -> Unit,
     onStartCrop: (PhotoItem) -> Unit,
-    onSelectExportQuality: (ExportQuality) -> Unit,
     onSelectLayoutPreset: (LayoutPreset) -> Unit,
     onStartEditDate: (PhotoItem) -> Unit,
     onClearSnackbar: () -> Unit
@@ -160,7 +182,7 @@ fun A4PreviewScreen(
     var isHoveringDeleteZone by remember { mutableStateOf(false) }
 
     // Single Photo Replacement State
-    var targetReplaceIndex by remember { mutableIntStateOf(-1) }
+    var targetReplaceIndex by androidx.compose.runtime.saveable.rememberSaveable { mutableIntStateOf(-1) }
     var photoIndexToDelete by remember { mutableIntStateOf(-1) }
     val singlePhotoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -187,6 +209,333 @@ fun A4PreviewScreen(
         }
     }
 
+    val options = uiState.options
+    var settings by rememberSaveable { mutableStateOf(false) }
+    var selectedPage by rememberSaveable { mutableIntStateOf(0) }
+    val total = maxOf(1, (uiState.photos.size + options.perPage - 1) / options.perPage)
+    val pageIndex = selectedPage.coerceIn(0, total - 1)
+    val pageStart = pageIndex * options.perPage
+    val visible = remember(uiState.photos, pageStart, options.perPage) {
+        uiState.photos.subList(pageStart, minOf(pageStart + options.perPage, uiState.photos.size))
+    }
+    val planForPage = remember(visible, options, uiState.layoutPreset) {
+        A4LayoutCalculator.computeLayout(visible.map { it.aspectRatio }, 595, 842 - options.lines.size * 21,
+            20f, 9f, uiState.layoutPreset)
+    }
+    // Keep gesture ownership on the sheet when the source slot leaves composition.
+    val currentPlan by rememberUpdatedState(planForPage)
+    val currentStart by rememberUpdatedState(pageStart)
+    var edge by remember { mutableIntStateOf(0) }
+    LaunchedEffect(edge, draggedIndex, pageIndex) {
+        if (edge != 0 && draggedIndex >= 0 && pageIndex + edge in 0 until total) {
+            kotlinx.coroutines.delay(650)
+            if (draggedIndex >= 0 && edge != 0) {
+                hoveredTargetIndex = -1
+                selectedPage = pageIndex + edge
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+        }
+    }
+    fun clearDrag() {
+        edge = 0
+        draggedIndex = -1
+        hoveredTargetIndex = -1
+        isHoveringDeleteZone = false
+    }
+    val dragModifier = Modifier.pointerInput(uiState.photos, options.perPage) {
+        fun hit(point: Offset) = currentPlan.photoAt(point.x / size.width, point.y / size.height, currentStart)
+        try {
+            detectDragGesturesAfterLongPress(
+                onDragStart = { point ->
+                    draggedIndex = hit(point)
+                    dragOffset = point
+                    if (draggedIndex >= 0) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                },
+                onDrag = { change, _ ->
+                    if (draggedIndex >= 0) {
+                        change.consume()
+                        val point = change.position
+                        dragOffset = point
+                        isHoveringDeleteZone = point.y < 0
+                        edge = when {
+                            point.y !in 0f..size.height.toFloat() -> 0
+                            point.x <= size.width * .07f -> -1
+                            point.x >= size.width * .93f -> 1
+                            else -> 0
+                        }
+                        val target = hit(point).takeUnless { it == draggedIndex } ?: -1
+                        if (target >= 0 && target != hoveredTargetIndex)
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        hoveredTargetIndex = target
+                    }
+                },
+                onDragEnd = {
+                    val source = draggedIndex
+                    val target = hoveredTargetIndex
+                    if (source >= 0) {
+                        if (isHoveringDeleteZone) photoIndexToDelete = source
+                        else if (target >= 0 && target != source) onSwapPhotos(source, target)
+                    }
+                    clearDrag()
+                },
+                onDragCancel = { clearDrag() }
+            )
+        } finally { clearDrag() }
+    }
+    LaunchedEffect(pageIndex, total) {
+        selectedPage = pageIndex
+        animZoom.snapTo(1f)
+        animPanX.snapTo(0f)
+        animPanY.snapTo(0f)
+    }
+    if (settings) ReportSettings(isHindi, options, uiState.exportQuality, { settings = false }) { details, quality ->
+        settings = false
+        onConfigure(details, quality)
+    }
+
+    val lowRam = remember(context) {
+        context.getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == true
+    }
+    var savingImages by remember { mutableStateOf(false) }
+    var savedPages by remember { mutableIntStateOf(0) }
+    fun saveOutput(pdf: Boolean) {
+        if (!pdf) {
+            if (savingImages) return
+            savingImages = true
+            savedPages = 0
+            scope.launch {
+                try {
+                    A4PdfGenerator.exportImages(context, uiState.photos, options, uiState.layoutPreset, uiState.exportQuality) { file, count ->
+                        checkNotNull(ExportHelper.saveImageToGallery(context, file))
+                        savedPages = count
+                    }
+                    Toast.makeText(context, if (isHindi) "गैलरी में $savedPages इमेज सहेजी गईं"
+                        else "Saved $savedPages images to Gallery", Toast.LENGTH_LONG).show()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    Toast.makeText(context, if (isHindi) "$total में से $savedPages सहेजे गए। जगह और अनुमति जाँचें।"
+                        else "Saved $savedPages of $total. Check storage and permissions.", Toast.LENGTH_LONG).show()
+                } finally { savingImages = false }
+            }
+            return
+        }
+        val file = uiState.generatedPdfFile
+        if (file == null) {
+            Toast.makeText(context, PoshanStrings.preparingPdf(isHindi), Toast.LENGTH_SHORT).show()
+            return
+        }
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ExportHelper.savePdfToPublicDownloads(context, file)
+                }.getOrNull()
+            }
+            when {
+                result == null -> Toast.makeText(context, if (isHindi) "सहेज नहीं पाए" else "Save failed", Toast.LENGTH_SHORT).show()
+                else -> ExportHelper.openPdf(context, file)
+            }
+        }
+    }
+    var pendingPdf by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) saveOutput(pendingPdf)
+        else Toast.makeText(context, if (isHindi) "सहेजने के लिए अनुमति चाहिए" else "Storage permission needed to save", Toast.LENGTH_SHORT).show()
+    }
+    fun requestSave(pdf: Boolean) {
+        val write = android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+        if (android.os.Build.VERSION.SDK_INT < 29 && context.checkSelfPermission(write) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            pendingPdf = pdf
+            permission.launch(write)
+        } else saveOutput(pdf)
+    }
+
+    val controls: @Composable () -> Unit = {
+            Surface(
+                tonalElevation = 6.dp,
+                shadowElevation = 10.dp
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = onUndo, enabled = uiState.canUndo) {
+                            Icon(Icons.AutoMirrored.Filled.Undo, if (isHindi) "पूर्ववत करें" else "Undo")
+                        }
+                        IconButton(onClick = onRedo, enabled = uiState.canRedo) {
+                            Icon(Icons.AutoMirrored.Filled.Redo, if (isHindi) "दोहराएँ" else "Redo")
+                        }
+                        val missing = uiState.photos.filter { it.dateMillis == null }
+                        if (missing.isNotEmpty()) {
+                            TextButton(onClick = { onStartEditDate(missing.first()) }) {
+                                Text(if (isHindi) "तारीख जाँचें (${missing.size})" else "Check dates (${missing.size})", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                        if (uiState.photos.size > 1) {
+                            Text(if (total > 1) {
+                                if (isHindi) "पेज बदलने के लिए फोटो किनारे पर रोकें" else "Hold photo at edge to turn page"
+                            } else if (isHindi) "क्रम बदलने के लिए फोटो दबाकर खींचें" else "Hold and drag a photo to swap",
+                                style = MaterialTheme.typography.labelMedium)
+                        }
+                        if (uiState.isExporting) CircularProgressIndicator(Modifier.size(20.dp))
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            Modifier.weight(1f).clip(RoundedCornerShape(14.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                .border(1.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(14.dp))
+                                .clickable(enabled = !uiState.isLoading, role = androidx.compose.ui.semantics.Role.Button) { settings = true }
+                                .heightIn(min = 52.dp).padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Default.Tune, null, tint = MaterialTheme.colorScheme.primary)
+                            Column(Modifier.weight(1f)) {
+                                Text(if (isHindi) "पेज और PDF सेटिंग्स" else "Pages and PDF settings",
+                                    fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                                Text(if (isHindi) uiState.exportQuality.labelHi else uiState.exportQuality.labelEn,
+                                    style = MaterialTheme.typography.labelSmall)
+                            }
+                            Text(uiState.progress, fontSize = 15.sp)
+                            Icon(Icons.Default.ExpandMore, contentDescription = if (isHindi) "सेटिंग्स खोलें" else "Open settings", tint = MaterialTheme.colorScheme.primary)
+                        }
+                        if (!uiState.isExporting && uiState.generatedPdfFile == null && uiState.photos.isNotEmpty()) {
+                            TextButton(onRetry) { Text(if (isHindi) "फिर कोशिश करें" else "Retry") }
+                        }
+                    }
+
+                    // Primary Row: Download PDF & Save Image (Both prominent + Open after save)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        // 1. Download PDF Button (Saves and opens immediately)
+                        Button(
+                            onClick = {
+                                requestSave(true)
+                            },
+                            enabled = uiState.generatedPdfFile != null && !uiState.isExporting,
+                            contentPadding = PaddingValues(6.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary
+                            )
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Download,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = PoshanStrings.downloadPdf(isHindi),
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        // Save every page to Gallery.
+                        FilledTonalButton(
+                            onClick = {
+                                requestSave(false)
+                            },
+                            enabled = !savingImages && !uiState.isLoading && uiState.photos.isNotEmpty() && !uiState.isExporting,
+                            contentPadding = PaddingValues(6.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Image,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (savingImages) "$savedPages / $total" else if (total == 1) PoshanStrings.saveImage(isHindi) else if (isHindi) "$total इमेज सहेजें" else "Save $total images",
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+
+                    // Secondary Row: WhatsApp Share & Direct Print Spooler
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                val pdf = uiState.generatedPdfFile
+                                if (pdf != null && pdf.exists()) {
+                                    ExportHelper.shareToWhatsApp(context, pdf)
+                                } else {
+                                    Toast.makeText(context, PoshanStrings.preparingPdf(isHindi), Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            enabled = uiState.generatedPdfFile != null && !uiState.isExporting,
+                            contentPadding = PaddingValues(6.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = Color(0xFF25D366).copy(alpha = 0.16f),
+                                contentColor = Color(0xFF1B8A44)
+                            )
+                        ) {
+                            Icon(imageVector = Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(text = PoshanStrings.whatsApp(isHindi), fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        }
+
+                        FilledTonalButton(
+                            onClick = {
+                                val pdf = uiState.generatedPdfFile
+                                if (pdf != null && pdf.exists()) {
+                                    ExportHelper.printDocument(context, pdf)
+                                } else {
+                                    Toast.makeText(context, PoshanStrings.preparingPdf(isHindi), Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            enabled = uiState.generatedPdfFile != null && !uiState.isExporting,
+                            contentPadding = PaddingValues(6.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(imageVector = Icons.Default.Print, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(text = PoshanStrings.print(isHindi), fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                        }
+                    }
+                }
+            }
+    }
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
@@ -195,13 +544,9 @@ fun A4PreviewScreen(
                     Column {
                         Text(
                             text = PoshanStrings.a4Title(isHindi),
+                            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                             fontWeight = FontWeight.Bold,
                             fontSize = 18.sp
-                        )
-                        Text(
-                            text = PoshanStrings.a4Subtitle(isHindi, uiState.photos.size),
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                         )
                     }
                 },
@@ -209,13 +554,14 @@ fun A4PreviewScreen(
                     IconButton(onClick = onBack) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back"
+                            contentDescription = if (isHindi) "वापस" else "Back"
                         )
                     }
                 },
                 actions = {
                     // Add Photo Button: Allows appending photos to current A4 sheet
                     IconButton(
+                        enabled = !uiState.isLoading,
                         onClick = { addPhotosPickerLauncher.launch("image/*") }
                     ) {
                         Icon(
@@ -227,6 +573,7 @@ fun A4PreviewScreen(
 
                     // Reset Button: Restores original ascending date sort and smoothly resets zoom
                     IconButton(
+                        enabled = !uiState.isLoading,
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             scope.launch {
@@ -253,199 +600,15 @@ fun A4PreviewScreen(
                 )
             )
         },
-        bottomBar = {
-            Surface(
-                tonalElevation = 6.dp,
-                shadowElevation = 10.dp
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    // Export Quality Mode Selector (WhatsApp Mode vs HQ Print Mode)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = if (isHindi) "क्वालिटी:" else "Quality:",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            ExportQuality.entries.forEach { quality ->
-                                val isSelected = (uiState.exportQuality == quality)
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-                                    border = BorderStroke(1.dp, if (isSelected) MaterialTheme.colorScheme.primary else Color.Gray.copy(alpha = 0.35f)),
-                                    modifier = Modifier.clickable { onSelectExportQuality(quality) }
-                                ) {
-                                    Text(
-                                        text = if (isHindi) quality.labelHi else quality.labelEn,
-                                        fontSize = 11.sp,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // Primary Row: Download PDF & Save Image (Both prominent + Open after save)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        // 1. Download PDF Button (Saves and opens immediately)
-                        Button(
-                            onClick = {
-                                val pdf = uiState.generatedPdfFile
-                                if (pdf != null && pdf.exists()) {
-                                    ExportHelper.savePdfToPublicDownloads(context, pdf)
-                                    Toast.makeText(
-                                        context,
-                                        PoshanStrings.pdfSavedToast(isHindi),
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                    // Auto-open PDF in viewer
-                                    ExportHelper.openPdf(context, pdf)
-                                } else {
-                                    Toast.makeText(context, PoshanStrings.preparingPdf(isHindi), Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary
-                            )
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Download,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = PoshanStrings.downloadPdf(isHindi),
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-
-                        // 2. Save Image Button (Saves directly to Gallery and opens immediately)
-                        FilledTonalButton(
-                            onClick = {
-                                val img = uiState.generatedImageFile
-                                if (img != null && img.exists()) {
-                                    ExportHelper.saveImageToGallery(context, img)
-                                    Toast.makeText(
-                                        context,
-                                        PoshanStrings.imageSavedToast(isHindi),
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                    // Auto-open Image in gallery
-                                    ExportHelper.openImage(context, img)
-                                } else {
-                                    Toast.makeText(context, PoshanStrings.preparingImage(isHindi), Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer
-                            )
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Image,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = PoshanStrings.saveImage(isHindi),
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-
-                    // Secondary Row: WhatsApp Share & Direct Print Spooler
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilledTonalButton(
-                            onClick = {
-                                val pdf = uiState.generatedPdfFile
-                                if (pdf != null && pdf.exists()) {
-                                    ExportHelper.shareToWhatsApp(context, pdf)
-                                } else {
-                                    Toast.makeText(context, PoshanStrings.preparingPdf(isHindi), Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp),
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = Color(0xFF25D366).copy(alpha = 0.16f),
-                                contentColor = Color(0xFF1B8A44)
-                            )
-                        ) {
-                            Icon(imageVector = Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(text = PoshanStrings.whatsApp(isHindi), fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                        }
-
-                        FilledTonalButton(
-                            onClick = {
-                                val pdf = uiState.generatedPdfFile
-                                if (pdf != null && pdf.exists()) {
-                                    ExportHelper.printDocument(context, pdf)
-                                } else {
-                                    Toast.makeText(context, PoshanStrings.preparingPdf(isHindi), Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Icon(imageVector = Icons.Default.Print, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(text = PoshanStrings.print(isHindi), fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        }
-                    }
-                }
-            }
-        }
     ) { innerPadding ->
+        BoxWithConstraints(Modifier.fillMaxSize().padding(innerPadding)) {
+            val side = maxWidth >= 720.dp || (maxWidth >= 480.dp && maxHeight < 400.dp)
+            val panelHeight = maxHeight * 0.48f
+            val panelWidth = (maxWidth * 0.42f).coerceAtMost(380.dp)
+            val page: @Composable (Modifier) -> Unit = { area ->
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
+            modifier = area
+                .clipToBounds()
                 .background(if (uiState.isDarkTheme) Color(0xFF14181B) else Color(0xFFE2E7EB))
                 // Smooth Spring Pinch-to-Zoom and Pan (Jitter-free, 120fps hardware vsync)
                 .pointerInput(Unit) {
@@ -473,7 +636,7 @@ fun A4PreviewScreen(
                                     }
                                 }
                                 event.changes.forEach { it.consume() }
-                            } else if (pressedChanges.size == 1 && animZoom.value > 1.05f) {
+                            } else if (pressedChanges.size == 1 && draggedIndex == -1 && animZoom.value > 1.05f) {
                                 // 1-finger pan while zoomed into the document
                                 val panChange = event.calculatePan()
                                 scope.launch {
@@ -528,16 +691,16 @@ fun A4PreviewScreen(
                 },
             contentAlignment = Alignment.Center
         ) {
-            if (uiState.isExporting && uiState.generatedPdfFile == null) {
+            if (uiState.photos.isEmpty()) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+
                     Text(
-                        text = if (isHindi) "A4 रिपोर्ट तैयार हो रही है..." else "Creating compressed A4 report...",
+                        text = if (isHindi) "फोटो जोड़ें या पूर्ववत करें" else "Add photos or undo removal",
                         fontWeight = FontWeight.Medium,
-                        fontSize = 14.sp
+                        fontSize = 16.sp
                     )
                 }
             } else {
@@ -545,108 +708,122 @@ fun A4PreviewScreen(
                     modifier = Modifier.fillMaxSize(),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    // Floating Delete Drop Target Zone when dragging
-                    AnimatedVisibility(
-                        visible = draggedIndex != -1,
-                        enter = fadeIn() + slideInVertically(),
-                        exit = fadeOut() + slideOutVertically()
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(24.dp),
-                            color = if (isHoveringDeleteZone) Color(0xFFD32F2F) else Color(0xDD37474F),
-                            border = BorderStroke(2.dp, if (isHoveringDeleteZone) Color.White else Color(0xFFE57373)),
-                            shadowElevation = if (isHoveringDeleteZone) 14.dp else 4.dp,
-                            modifier = Modifier
-                                .padding(top = 8.dp, bottom = 4.dp)
-                                .graphicsLayer {
-                                    scaleX = if (isHoveringDeleteZone) 1.08f else 1f
-                                    scaleY = if (isHoveringDeleteZone) 1.08f else 1f
-                                }
+                    // Keep paper constraints stable so pointerInput survives the toolbar change.
+                    Box(Modifier.fillMaxWidth().height(62.dp), contentAlignment = Alignment.Center) {
+                        // Floating Delete Drop Target Zone when dragging
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = draggedIndex != -1,
+                            enter = fadeIn() + slideInVertically(),
+                            exit = fadeOut() + slideOutVertically()
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            Surface(
+                                shape = RoundedCornerShape(24.dp),
+                                color = if (isHoveringDeleteZone) Color(0xFFD32F2F) else Color(0xDD37474F),
+                                border = BorderStroke(2.dp, if (isHoveringDeleteZone) Color.White else Color(0xFFE57373)),
+                                shadowElevation = if (isHoveringDeleteZone) 14.dp else 4.dp,
+                                modifier = Modifier
+                                    .padding(top = 8.dp, bottom = 4.dp)
+                                    .graphicsLayer {
+                                        scaleX = if (isHoveringDeleteZone) 1.08f else 1f
+                                        scaleY = if (isHoveringDeleteZone) 1.08f else 1f
+                                    }
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Delete,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Text(
-                                    text = if (isHoveringDeleteZone)
-                                        (if (isHindi) "छोड़ें और हटाएं" else "Release to Remove")
-                                    else
-                                        (if (isHindi) "हटाने के लिए यहाँ लाएँ (Drop to Remove)" else "Drag here to Remove"),
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Text(
+                                        text = if (isHoveringDeleteZone)
+                                            (if (isHindi) "छोड़ें और हटाएं" else "Release to Remove")
+                                        else
+                                            (if (isHindi) "हटाने के लिए यहाँ लाएँ" else "Drag here to Remove"),
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 16.sp
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    // Layout Presets Row (Justified / Left / Center / Right)
-                    if (draggedIndex == -1) {
-                        Surface(
-                            shape = RoundedCornerShape(20.dp),
-                            color = if (uiState.isDarkTheme) Color(0xFF1E2429) else Color(0xFFF0F4F8),
-                            tonalElevation = 2.dp,
-                            shadowElevation = 2.dp,
-                            border = BorderStroke(1.dp, if (uiState.isDarkTheme) Color(0xFF333D45) else Color(0xFFCFD8DC)),
-                            modifier = Modifier.padding(top = 6.dp, bottom = 4.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                        // Layout Presets Row (Justified / Left / Center / Right)
+                        if (draggedIndex == -1) {
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = if (uiState.isDarkTheme) Color(0xFF1E2429) else Color(0xFFF0F4F8),
+                                tonalElevation = 2.dp,
+                                shadowElevation = 2.dp,
+                                border = BorderStroke(1.dp, if (uiState.isDarkTheme) Color(0xFF333D45) else Color(0xFFCFD8DC)),
+                                modifier = Modifier.padding(top = 6.dp, bottom = 4.dp)
                             ) {
-                                val presets = listOf(
-                                    Triple(LayoutPreset.JUSTIFIED, if (isHindi) "ग्रिड" else "Grid", Icons.Default.GridView),
-                                    Triple(LayoutPreset.COMPACT, if (isHindi) "सटा हुआ" else "Compact", Icons.Default.ViewCompact),
-                                    Triple(LayoutPreset.LEFT, if (isHindi) "बाएं" else "Left", Icons.AutoMirrored.Filled.FormatAlignLeft),
-                                    Triple(LayoutPreset.CENTER, if (isHindi) "मध्य" else "Center", Icons.Default.FormatAlignCenter),
-                                    Triple(LayoutPreset.RIGHT, if (isHindi) "दाएं" else "Right", Icons.AutoMirrored.Filled.FormatAlignRight)
-                                )
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp, vertical = 3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    val presets = listOf(
+                                        Triple(LayoutPreset.JUSTIFIED, if (isHindi) "ग्रिड" else "Grid", Icons.Default.GridView),
+                                        Triple(LayoutPreset.COMPACT, if (isHindi) "सटा हुआ" else "Compact", Icons.Default.ViewCompact),
+                                        Triple(LayoutPreset.LEFT, if (isHindi) "बाएं" else "Left", Icons.AutoMirrored.Filled.FormatAlignLeft),
+                                        Triple(LayoutPreset.CENTER, if (isHindi) "मध्य" else "Center", Icons.Default.FormatAlignCenter),
+                                        Triple(LayoutPreset.RIGHT, if (isHindi) "दाएं" else "Right", Icons.AutoMirrored.Filled.FormatAlignRight)
+                                    )
 
-                                presets.forEach { (preset, label, icon) ->
-                                    val isSelected = uiState.layoutPreset == preset
-                                    Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = if (isSelected) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            Color.Transparent
-                                        },
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .clickable { onSelectLayoutPreset(preset) }
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    presets.forEach { (preset, label, icon) ->
+                                        val isSelected = uiState.layoutPreset == preset
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = if (isSelected) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                Color.Transparent
+                                            },
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .clickable { onSelectLayoutPreset(preset) }
                                         ) {
-                                            Icon(
-                                                imageVector = icon,
-                                                contentDescription = label,
-                                                tint = if (isSelected) Color.White else (if (uiState.isDarkTheme) Color.LightGray else Color(0xFF546E7A)),
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                            Text(
-                                                text = label,
-                                                fontSize = 11.sp,
-                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                                color = if (isSelected) Color.White else (if (uiState.isDarkTheme) Color.LightGray else Color(0xFF546E7A))
-                                            )
+                                            Row(
+                                                modifier = Modifier.heightIn(min = 46.dp).padding(horizontal = 8.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = icon,
+                                                    contentDescription = label,
+                                                    tint = if (isSelected) Color.White else (if (uiState.isDarkTheme) Color.LightGray else Color(0xFF546E7A)),
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Text(
+                                                    text = label,
+                                                    fontSize = 15.sp,
+                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                    color = if (isSelected) Color.White else (if (uiState.isDarkTheme) Color.LightGray else Color(0xFF546E7A))
+                                                )
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
 
+                    }
+                    if (total > 1) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                            TextButton({ selectedPage = pageIndex - 1 }, enabled = pageIndex > 0) {
+                                Text(if (isHindi) "पिछला" else "Previous", fontSize = 16.sp)
+                            }
+                            Text("${pageIndex + 1} / $total", fontSize = 17.sp)
+                            TextButton({ selectedPage = pageIndex + 1 }, enabled = pageIndex + 1 < total) {
+                                Text(if (isHindi) "अगला" else "Next", fontSize = 16.sp)
+                            }
+                        }
+                    }
                     // A4 Paper Sheet (Canvas with true 1:1.414 ratio)
                     Box(
                         modifier = Modifier
@@ -661,23 +838,30 @@ fun A4PreviewScreen(
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        Box(
+                        BoxWithConstraints(
                             modifier = Modifier
-                                .fillMaxWidth()
                                 .aspectRatio(1f / 1.4142f)
                                 .shadow(elevation = 12.dp, shape = RoundedCornerShape(4.dp))
                                 .clip(RoundedCornerShape(4.dp))
                                 .background(Color.White)
                                 .border(1.dp, Color(0xFFD0D7DE), RoundedCornerShape(4.dp))
                         ) {
-                            val plan = uiState.a4Plan
-                            if (plan != null && uiState.photos.isNotEmpty()) {
-                                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                            val plan = planForPage
+                            val lineHeight = maxHeight * (21f / 842)
+                            val lineFont = with(LocalDensity.current) { (lineHeight * .68f).toSp() }
+                            Column(Modifier.fillMaxWidth().padding(top = lineHeight * .5f), horizontalAlignment = Alignment.CenterHorizontally) {
+                                options.lines.forEach { line ->
+                                    Text(line, color = Color.Black, maxLines = 1, fontSize = lineFont, lineHeight = lineFont,
+                                        modifier = Modifier.height(lineHeight), overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                }
+                            }
+                            if (visible.isNotEmpty()) {
+                                BoxWithConstraints(modifier = Modifier.fillMaxSize().padding(top = lineHeight * options.lines.size).then(dragModifier)) {
                                     val paperWidth = maxWidth
                                     val paperHeight = maxHeight
 
                                     // Render each photo slot
-                                    uiState.photos.forEachIndexed { index, photo ->
+                                    visible.forEachIndexed { index, photo ->
                                         if (index < plan.cells.size) {
                                             val cell = plan.cells[index]
                                             val normLeft = cell.contentBounds.left / plan.pageWidth
@@ -690,8 +874,8 @@ fun A4PreviewScreen(
                                             val slotW = paperWidth * normWidth
                                             val slotH = paperHeight * normHeight
 
-                                            val isBeingDragged = (draggedIndex == index)
-                                            val isHoveredTarget = (hoveredTargetIndex == index && draggedIndex != -1 && draggedIndex != index)
+                                            val isBeingDragged = (draggedIndex == pageStart + index)
+                                            val isHoveredTarget = (hoveredTargetIndex == pageStart + index && draggedIndex != -1 && draggedIndex != pageStart + index)
 
                                             val slotBorderWidth by animateDpAsState(
                                                 targetValue = when {
@@ -726,76 +910,6 @@ fun A4PreviewScreen(
                                                     .graphicsLayer {
                                                         alpha = if (isBeingDragged) 0.3f else 1.0f
                                                     }
-                                                    // Long Press + Drag to Move / Reorder / Delete
-                                                    .pointerInput(photo.id) {
-                                                        detectDragGesturesAfterLongPress(
-                                                            onDragStart = {
-                                                                if (animZoom.value <= 1.1f) {
-                                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                                    draggedIndex = index
-                                                                    dragOffset = Offset.Zero
-                                                                    hoveredTargetIndex = -1
-                                                                    isHoveringDeleteZone = false
-                                                                }
-                                                            },
-                                                            onDrag = { change, dragAmount ->
-                                                                change.consume()
-                                                                dragOffset += dragAmount
-
-                                                                val currentCenterY = (slotY.toPx() + (slotH.toPx() / 2f)) + dragOffset.y
-                                                                // If dragged near top edge of the canvas or dragged upwards towards delete zone
-                                                                val nearTop = currentCenterY < 140f || dragOffset.y < -180f
-                                                                isHoveringDeleteZone = nearTop
-
-                                                                if (!nearTop) {
-                                                                    val currentCenterX = (slotX.toPx() + (slotW.toPx() / 2f)) + dragOffset.x
-                                                                    val paperWidthPx = paperWidth.toPx()
-                                                                    val paperHeightPx = paperHeight.toPx()
-
-                                                                    val hovered = plan.cells.indexOfFirst { candidateCell ->
-                                                                        val cLeft = paperWidthPx * (candidateCell.cellBounds.left / plan.pageWidth)
-                                                                        val cRight = paperWidthPx * (candidateCell.cellBounds.right / plan.pageWidth)
-                                                                        val cTop = paperHeightPx * (candidateCell.cellBounds.top / plan.pageHeight)
-                                                                        val cBottom = paperHeightPx * (candidateCell.cellBounds.bottom / plan.pageHeight)
-                                                                        currentCenterX in cLeft..cRight && currentCenterY in cTop..cBottom
-                                                                    }
-                                                                    val newTarget = if (hovered != draggedIndex) hovered else -1
-                                                                    if (newTarget != hoveredTargetIndex && newTarget != -1) {
-                                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                    }
-                                                                    hoveredTargetIndex = newTarget
-                                                                } else {
-                                                                    hoveredTargetIndex = -1
-                                                                }
-                                                            },
-                                                            onDragEnd = {
-                                                                if (isHoveringDeleteZone && draggedIndex != -1) {
-                                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                                    val toRemove = draggedIndex
-                                                                    draggedIndex = -1
-                                                                    isHoveringDeleteZone = false
-                                                                    photoIndexToDelete = toRemove
-                                                                } else {
-                                                                    val target = hoveredTargetIndex
-                                                                    val source = draggedIndex
-                                                                    if (source != -1 && target != -1 && source != target) {
-                                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                        onSwapPhotos(source, target)
-                                                                    }
-                                                                    draggedIndex = -1
-                                                                    dragOffset = Offset.Zero
-                                                                    hoveredTargetIndex = -1
-                                                                    isHoveringDeleteZone = false
-                                                                }
-                                                            },
-                                                            onDragCancel = {
-                                                                draggedIndex = -1
-                                                                dragOffset = Offset.Zero
-                                                                hoveredTargetIndex = -1
-                                                                isHoveringDeleteZone = false
-                                                            }
-                                                        )
-                                                    }
                                                     // Tap photo to open in Full Screen Viewer
                                                     .pointerInput(photo.id) {
                                                         detectTapGestures(
@@ -811,14 +925,14 @@ fun A4PreviewScreen(
                                                 AsyncImage(
                                                     model = ImageRequest.Builder(LocalContext.current)
                                                         .data(photo.uri)
-                                                        .crossfade(true)
+                                                        .crossfade(!lowRam)
                                                         .build(),
                                                     contentDescription = null,
                                                     contentScale = ContentScale.Fit,
                                                     modifier = Modifier.fillMaxSize()
                                                 )
 
-                                                // Clean Header Overlay: Slot Badge (#1) + Compact Date/Time + Quick Delete
+                                                // Clean Header Overlay: Slot Badge (#1) + Date + Quick Delete
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
@@ -839,7 +953,7 @@ fun A4PreviewScreen(
                                                                 shape = RoundedCornerShape(3.dp)
                                                             ) {
                                                                 Text(
-                                                                    text = "#${index + 1}",
+                                                                    text = "#${pageStart + index + 1}",
                                                                     color = Color.White,
                                                                     fontWeight = FontWeight.Bold,
                                                                     fontSize = 9.sp,
@@ -847,7 +961,7 @@ fun A4PreviewScreen(
                                                                 )
                                                             }
 
-                                                            // Compact Date + Time (Direct tap to edit date)
+                                                            // Date (Direct tap to edit date)
                                                             Surface(
                                                                 color = Color(0x44000000),
                                                                 shape = RoundedCornerShape(4.dp),
@@ -862,7 +976,7 @@ fun A4PreviewScreen(
                                                                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
                                                                 ) {
                                                                     Text(
-                                                                        text = PhotoItem.formatCompactDate(photo.dateMillis),
+                                                                        text = if (photo.dateMillis == null) (if (isHindi) "तारीख जाँचें" else "Check date") else PhotoItem.formatDateOnly(photo.dateMillis),
                                                                         color = Color(0xFFFFEB3B),
                                                                         fontWeight = FontWeight.Bold,
                                                                         fontSize = 9.sp,
@@ -878,11 +992,11 @@ fun A4PreviewScreen(
                                                             color = Color(0xFFD32F2F),
                                                             modifier = Modifier
                                                                 .size(16.dp)
-                                                                .clickable { photoIndexToDelete = index }
+                                                                .clickable { photoIndexToDelete = pageStart + index }
                                                         ) {
                                                             Icon(
                                                                 imageVector = Icons.Default.Close,
-                                                                contentDescription = "Remove photo",
+                                                                contentDescription = if (isHindi) "फोटो हटाएँ" else "Remove photo",
                                                                 tint = Color.White,
                                                                 modifier = Modifier
                                                                     .fillMaxSize()
@@ -919,17 +1033,11 @@ fun A4PreviewScreen(
 
                                     // Elevated Floating Dragged Item Preview
                                     val activeDraggedPhoto = uiState.photos.getOrNull(draggedIndex)
-                                    if (draggedIndex != -1 && activeDraggedPhoto != null && draggedIndex < plan.cells.size) {
-                                        val dCell = plan.cells[draggedIndex]
-                                        val dNormLeft = dCell.contentBounds.left / plan.pageWidth
-                                        val dNormTop = dCell.contentBounds.top / plan.pageHeight
-                                        val dNormWidth = dCell.contentBounds.width / plan.pageWidth
-                                        val dNormHeight = dCell.contentBounds.height / plan.pageHeight
-
-                                        val origSlotX = paperWidth * dNormLeft
-                                        val origSlotY = paperHeight * dNormTop
-                                        val slotW = paperWidth * dNormWidth
-                                        val slotH = paperHeight * dNormHeight
+                                    if (activeDraggedPhoto != null) {
+                                        val slotW = paperWidth * .28f
+                                        val slotH = paperHeight * .24f
+                                        val origSlotX = -slotW / 2
+                                        val origSlotY = -slotH / 2
 
                                         Box(
                                             modifier = Modifier
@@ -968,10 +1076,10 @@ fun A4PreviewScreen(
                                                 modifier = Modifier.align(Alignment.TopStart)
                                             ) {
                                                 Text(
-                                                    text = if (isHoveringDeleteZone) "Delete" else "#${draggedIndex + 1}",
+                                                    text = if (isHoveringDeleteZone) (if (isHindi) "हटाएँ" else "Delete") else "#${draggedIndex + 1}",
                                                     color = Color.White,
                                                     fontWeight = FontWeight.Bold,
-                                                    fontSize = 11.sp,
+                                                    fontSize = 15.sp,
                                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                                 )
                                             }
@@ -981,6 +1089,24 @@ fun A4PreviewScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+            }
+            if (uiState.isLoading) {
+                Column(Modifier.align(Alignment.Center).verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator()
+                    Text(uiState.loadingMessage, Modifier.padding(12.dp))
+                }
+            } else if (side) {
+                Row(Modifier.fillMaxSize()) {
+                    page(Modifier.weight(1f).fillMaxSize())
+                    Box(Modifier.width(panelWidth)) { controls() }
+                }
+            } else {
+                Column(Modifier.fillMaxSize()) {
+                    page(Modifier.weight(1f).fillMaxWidth())
+                    Box(Modifier.heightIn(max = panelHeight)) { controls() }
                 }
             }
         }
@@ -1001,9 +1127,9 @@ fun A4PreviewScreen(
             text = {
                 Text(
                     text = if (isHindi)
-                        "क्या आप वाकई फोटो #${photoNum} (${photo.dateDisplay}) को इस A4 रिपोर्ट से हटाना चाहते हैं?"
+                        "क्या आप वाकई फोटो #${photoNum} (${photo.dateMillis?.let { PhotoItem.formatCompactDate(it) } ?: "—"}) को इस A4 रिपोर्ट से हटाना चाहते हैं?"
                     else
-                        "Are you sure you want to remove photo #${photoNum} (${photo.dateDisplay}) from this A4 report?"
+                        "Are you sure you want to remove photo #${photoNum} (${photo.dateMillis?.let { PhotoItem.formatCompactDate(it) } ?: "—"}) from this A4 report?"
                 )
             },
             confirmButton = {
@@ -1097,6 +1223,7 @@ fun FullScreenPhotoViewerDialog(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
+                .safeDrawingPadding().clipToBounds()
         ) {
             // Interactive Zoom & Pan Photo (Spring-Physics & zero-recomposition)
             Box(
@@ -1194,9 +1321,9 @@ fun FullScreenPhotoViewerDialog(
                 AsyncImage(
                     model = ImageRequest.Builder(context)
                         .data(photo.uri)
-                        .crossfade(true)
+                        .crossfade(false)
                         .build(),
-                    contentDescription = "Full Screen Photo #${photoIndex + 1}",
+                    contentDescription = if (isHindi) "फोटो क्रमांक ${photoIndex + 1}" else "Full Screen Photo #${photoIndex + 1}",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxSize()
@@ -1224,14 +1351,11 @@ fun FullScreenPhotoViewerDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = onDismiss) {
                             Icon(
                                 imageVector = Icons.Default.Close,
-                                contentDescription = "Close",
+                                contentDescription = if (isHindi) "बंद करें" else "Close",
                                 tint = Color.White
                             )
                         }
@@ -1243,9 +1367,9 @@ fun FullScreenPhotoViewerDialog(
                                 fontSize = 16.sp
                             )
                             Text(
-                                text = photo.dateDisplay,
+                                text = photo.dateMillis?.let { PhotoItem.formatCompactDate(it) } ?: if (isHindi) "तारीख जाँचें" else "Check date",
                                 color = Color(0xFFFFEB3B),
-                                fontSize = 13.sp,
+                                fontSize = 16.sp,
                                 fontWeight = FontWeight.Medium
                             )
                         }
@@ -1258,13 +1382,13 @@ fun FullScreenPhotoViewerDialog(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Edit,
-                            contentDescription = "Edit Date",
+                            contentDescription = if (isHindi) "तारीख बदलें" else "Edit Date",
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
                             text = if (isHindi) "तारीख बदलें" else "Edit Date",
-                            fontSize = 13.sp,
+                            fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -1284,7 +1408,7 @@ fun FullScreenPhotoViewerDialog(
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Previous",
+                            contentDescription = if (isHindi) "पिछला" else "Previous",
                             tint = Color.White
                         )
                     }
@@ -1301,7 +1425,7 @@ fun FullScreenPhotoViewerDialog(
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Next",
+                            contentDescription = if (isHindi) "अगला" else "Next",
                             tint = Color.White
                         )
                     }
@@ -1335,14 +1459,14 @@ fun FullScreenPhotoViewerDialog(
                     ) {
                         Icon(
                             imageVector = Icons.Default.SwapHoriz,
-                            contentDescription = "Replace",
+                            contentDescription = if (isHindi) "बदलें" else "Replace",
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = if (isHindi) "फोटो बदलें" else "Replace",
                             fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp
+                            fontSize = 16.sp
                         )
                     }
 
@@ -1358,7 +1482,7 @@ fun FullScreenPhotoViewerDialog(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Crop,
-                            contentDescription = "Crop Photo",
+                            contentDescription = if (isHindi) "फोटो काटें" else "Crop Photo",
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))

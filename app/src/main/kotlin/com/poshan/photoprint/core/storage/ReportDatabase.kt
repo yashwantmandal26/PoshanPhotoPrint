@@ -41,13 +41,6 @@ class ReportDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    private val _reportsFlow = MutableStateFlow<List<ReportRecord>>(emptyList())
-    val reportsFlow: Flow<List<ReportRecord>> = _reportsFlow.asStateFlow()
-
-    init {
-        refreshReportsCache()
-    }
-
     override fun onCreate(db: SQLiteDatabase) {
         val createSql = """
             CREATE TABLE $TABLE_REPORTS (
@@ -71,13 +64,6 @@ class ReportDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    override fun onOpen(db: SQLiteDatabase) {
-        super.onOpen(db)
-        try {
-            db.execSQL("ALTER TABLE $TABLE_REPORTS ADD COLUMN $COL_PHOTOS_JSON TEXT")
-        } catch (_: Exception) {}
-    }
-
     suspend fun saveReport(report: ReportRecord) = withContext(Dispatchers.IO) {
         val db = writableDatabase
         val values = ContentValues().apply {
@@ -89,8 +75,7 @@ class ReportDatabase(context: Context) : SQLiteOpenHelper(
             put(COL_IMAGE_PATH, report.imagePath)
             put(COL_PHOTOS_JSON, report.photosJson)
         }
-        db.insertWithOnConflict(TABLE_REPORTS, null, values, SQLiteDatabase.CONFLICT_REPLACE)
-        refreshReportsCache()
+        check(db.insertWithOnConflict(TABLE_REPORTS, null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
     }
 
     suspend fun getAllReports(): List<ReportRecord> = withContext(Dispatchers.IO) {
@@ -138,7 +123,6 @@ class ReportDatabase(context: Context) : SQLiteOpenHelper(
             put(COL_PHOTOS_JSON, photosJson)
         }
         db.update(TABLE_REPORTS, values, "$COL_ID = ?", arrayOf(reportId))
-        refreshReportsCache()
     }
 
     suspend fun deleteReport(reportId: String) = withContext(Dispatchers.IO) {
@@ -154,44 +138,5 @@ class ReportDatabase(context: Context) : SQLiteOpenHelper(
             }
         }
         db.delete(TABLE_REPORTS, "$COL_ID = ?", arrayOf(reportId))
-        refreshReportsCache()
-    }
-
-    private fun refreshReportsCache() {
-        try {
-            val db = readableDatabase
-            val list = mutableListOf<ReportRecord>()
-            val cursor = db.query(
-                TABLE_REPORTS,
-                null,
-                null,
-                null,
-                null,
-                null,
-                "$COL_CREATED_AT DESC"
-            )
-            cursor.use {
-                val idIdx = cursor.getColumnIndexOrThrow(COL_ID)
-                val titleIdx = cursor.getColumnIndexOrThrow(COL_TITLE)
-                val createdIdx = cursor.getColumnIndexOrThrow(COL_CREATED_AT)
-                val countIdx = cursor.getColumnIndexOrThrow(COL_PHOTO_COUNT)
-                val pdfIdx = cursor.getColumnIndexOrThrow(COL_PDF_PATH)
-                val imgIdx = cursor.getColumnIndexOrThrow(COL_IMAGE_PATH)
-
-                while (cursor.moveToNext()) {
-                    list.add(
-                        ReportRecord(
-                            id = cursor.getString(idIdx),
-                            title = cursor.getString(titleIdx),
-                            createdAtMillis = cursor.getLong(createdIdx),
-                            photoCount = cursor.getInt(countIdx),
-                            pdfPath = cursor.getString(pdfIdx),
-                            imagePath = cursor.getString(imgIdx)
-                        )
-                    )
-                }
-            }
-            _reportsFlow.value = list
-        } catch (_: Exception) { }
     }
 }

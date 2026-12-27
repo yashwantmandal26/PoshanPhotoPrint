@@ -43,7 +43,17 @@ data class A4PagePlan(
     val marginPx: Float,
     val gapPx: Float,
     val cells: List<CellRects>
-)
+) {
+    fun photoAt(xFraction: Float, yFraction: Float, pageStart: Int): Int {
+        val x = xFraction * pageWidth
+        val y = yFraction * pageHeight
+        val slot = cells.indexOfFirst {
+            val bounds = it.cellBounds
+            x in bounds.left..bounds.right && y in bounds.top..bounds.bottom
+        }
+        return if (slot < 0) -1 else pageStart + slot
+    }
+}
 
 object A4LayoutCalculator {
 
@@ -85,7 +95,8 @@ object A4LayoutCalculator {
         pageHeight: Int = A4_HEIGHT_300_DPI,
         marginPx: Float = 60f,
         gapPx: Float = 24f,
-        preset: LayoutPreset = LayoutPreset.JUSTIFIED
+        preset: LayoutPreset = LayoutPreset.JUSTIFIED,
+        legacyGrid: Boolean = false
     ): A4PagePlan {
         val count = photoAspectRatios.size
         if (count == 0) {
@@ -117,6 +128,25 @@ object A4LayoutCalculator {
 
         val cells = mutableListOf<CellRects>()
 
+        if (isJustified && !legacyGrid) {
+            // Align every row on the same column centres. Centre an unpaired final photo.
+            val rows = usedRows
+            val height = (pageHeight - 2 * marginPx - (rows - 1) * gapPx) / rows
+            photoAspectRatios.forEachIndexed { index, aspect ->
+                val single = index == count - 1 && index % 2 == 0
+                val width = if (count == 1) pageWidth - 2 * marginPx else cellWidth
+                val left = if (single) (pageWidth - width) / 2 else marginPx + (index % 2) * (width + gapPx)
+                val top = marginPx + (index / 2) * (height + gapPx)
+                val ratio = aspect.takeIf { it > 0 && it.isFinite() } ?: 1f
+                val h = minOf(height, width / ratio)
+                val w = h * ratio
+                val x = left + (width - w) / 2
+                val y = top + (height - h) / 2
+                cells.add(CellRects(index, PageRect(left, top, left + width, top + height),
+                    PageRect(x, y, x + w, y + h)))
+            }
+            return A4PagePlan(pageWidth, pageHeight, rows, if (count == 1) 1 else cols, marginPx, gapPx, cells)
+        }
         if (isCompact) {
             // COMPACT PRESET:
             // All photos cluster tightly together in the exact middle of the A4 page (both vertically and horizontally).
