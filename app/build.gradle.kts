@@ -1,6 +1,7 @@
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.compose.compiler)
+  alias(libs.plugins.kotlin.serialization)
 }
 
 android {
@@ -10,8 +11,8 @@ android {
     applicationId = "com.poshan.photoprint"
     minSdk = 24
     targetSdk = 36
-    versionCode = 11
-    versionName = "2.5.1"
+    versionCode = 12
+    versionName = "2.5.2"
   }
 
   // Optional smaller offline APKs for direct distribution.
@@ -28,17 +29,17 @@ android {
   packaging.jniLibs.useLegacyPackaging = true
 
   buildTypes {
-    release {
-      isMinifyEnabled = true
-      isShrinkResources = true
-      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-    }
     create("compact") {
       initWith(getByName("release"))
       isMinifyEnabled = true
       isShrinkResources = true
       signingConfig = signingConfigs.getByName("debug")
       matchingFallbacks += "release"
+    }
+    release {
+      isMinifyEnabled = true
+      isShrinkResources = true
+      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }
   compileOptions {
@@ -105,4 +106,8 @@ dependencies {
   androidTestImplementation(libs.androidx.test.runner)
   androidTestImplementation(libs.androidx.test.espresso.core)
 
+  // Navigation
+  implementation(libs.androidx.navigation3.ui)
+  implementation(libs.androidx.navigation3.runtime)
+  implementation(libs.androidx.lifecycle.viewmodel.navigation3)
 }

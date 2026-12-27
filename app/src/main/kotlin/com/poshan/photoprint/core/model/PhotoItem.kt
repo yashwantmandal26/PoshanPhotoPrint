@@ -1,6 +1,5 @@
 package com.poshan.photoprint.core.model
 
-import androidx.core.net.toUri
 import android.net.Uri
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -26,7 +25,7 @@ data class PhotoItem(
     val orderIndex: Int = 0
 ) {
     val uri: Uri
-        get() = uriString.toUri()
+        get() = Uri.parse(uriString)
 
     constructor(
         uri: Uri,
