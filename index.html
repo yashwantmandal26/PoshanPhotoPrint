@@ -45,14 +45,14 @@
       display: block;
       padding: .85rem 1rem;
       border-radius: .85rem;
-      background: #14623f;
+      background: #00675f;
       color: #fff;
       font-size: 1.25rem;
       font-weight: 750;
       text-align: center;
       text-decoration: none;
     }
-    .download:hover { background: #0d4a2e; }
+    .download:hover { background: #004b45; }
     :focus-visible { outline: 3px solid #005bb8; outline-offset: 4px; }
     .info { margin: .65rem 0 0; text-align: center; color: #3e5749; font-size: 1rem; }
     section { margin-top: 1.5rem; padding-top: 1.1rem; border-top: 1px solid #cfded4; }
@@ -67,12 +67,34 @@
       <h1>पोषण फोटो प्रिंट</h1>
       <p>आँगनवाड़ी की फोटो से A4 रिपोर्ट बनाएँ, प्रिंट करें और भेजें।</p>
     </header>
-    <a class="download" href="./PoshanPhotoPrint-2.0.apk" download>ऐप डाउनलोड करें</a>
-    <p class="info">Android 7.0 या नया · संस्करण 2.0 · 21 MB</p>
-    <section aria-labelledby="install">
-      <h2 id="install">डाउनलोड के बाद</h2>
-      <p>डाउनलोड हुई APK फ़ाइल खोलें और <strong>इंस्टॉल करें</strong> दबाएँ। अगर Android अनुमति माँगे, तो अपने ब्राउज़र के लिए <strong>इस स्रोत से अनुमति दें</strong> चुनें।</p>
+    <a id="apk" class="download" href="https://github.com/yashwantmandal26/PoshanPhotoPrint/releases/latest/download/PoshanPhotoPrint.apk">नया ऐप डाउनलोड करें</a>
+    <p id="version" class="info" aria-live="polite">Android 7.0 या नया · नवीनतम संस्करण</p>
+    <section>
+      <h2>पहले से ऐप है?</h2>
+      <p>पुराना ऐप हटाए बिना इसी फोन पर नई APK खोलें और <strong>अपडेट करें</strong> चुनें। वर्जन 2.3 से आगे नया अपडेट ऐप खोलते ही दिखेगा।</p>
     </section>
+    <section>
+      <h2>पहली बार इंस्टॉल करने के लिए</h2>
+      <p>डाउनलोड हुई APK खोलें और <strong>इंस्टॉल करें</strong> दबाएँ। अगर Android पूछे तो इस डाउनलोड के लिए अपने ब्राउज़र को अनुमति दें।</p>
+    </section>
+    <p class="info"><a href="https://github.com/yashwantmandal26/PoshanPhotoPrint/releases/latest">GitHub पर नई रिलीज़ देखें</a></p>
   </main>
+  <script>
+    // The fixed download link works even when the API is rate-limited or JS is off.
+    fetch('https://api.github.com/repos/yashwantmandal26/PoshanPhotoPrint/releases/latest', {cache: 'no-store'})
+      .then(response => response.ok ? response.json() : null)
+      .then(release => {
+        if (!release) return;
+        const apk = release.assets.find(a => a.name === 'PoshanPhotoPrint.apk')
+          || release.assets.find(a => a.name.endsWith('.apk'));
+        if (!apk) return;
+        const version = release.tag_name.replace(/^v/, '');
+        document.getElementById('version').textContent =
+          'Android 7.0 या नया · वर्जन ' + version + ' · ' + (apk.size / 1000000).toFixed(1) + ' MB';
+        if (apk.name !== 'PoshanPhotoPrint.apk' && apk.browser_download_url.startsWith('https://github.com/yashwantmandal26/PoshanPhotoPrint/releases/download/')) {
+          document.getElementById('apk').href = apk.browser_download_url;
+        }
+      }).catch(() => {});
+  </script>
 </body>
 </html>
