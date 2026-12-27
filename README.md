@@ -33,15 +33,11 @@ uses the existing Android debug signing identity for compatibility. Never commit
 
 1. Increase versionCode and versionName in app/build.gradle.kts. Use numeric dotted versions.
 2. Run `.\gradlew.bat :app:testDebugUnitTest :app:assembleCompact` on the original signing machine.
-3. Run `python tools/prepare_update.py --latest` before publishing. It downloads the previous universal APK
-   from GitHub and prepares the new APK, update.json and a patch under build/release-VERSION.
-   Additional signed APK paths may be passed for users skipping versions.
+3. Run `python tools/prepare_update.py` to prepare the signed APK and update.json under build/release-VERSION.
 4. Verify the APK signature and test an upgrade. Publish all files referenced by update.json
    together with update.json as a stable GitHub Release tagged vVERSION, marked latest.
    Keep the asset name PoshanPhotoPrint.apk and never replace an already published version.
    The download site and app both follow the latest release automatically.
 
-The app matches installed APK bytes by SHA-256. It reconstructs a signed APK from
-unchanged ZIP data and downloaded bytes, checks its digest, package, version and signer,
-then opens Android's installer for confirmation. Devices without a matching patch are
-offered the full APK. The app continues to work without network access.
+The app downloads the full signed APK, verifies its digest, package, version and signer,
+and opens Android's installer for confirmation. The app remains usable offline.

@@ -32,15 +32,15 @@ import org.json.JSONObject
 private const val releases = "https://github.com/yashwantmandal26/PoshanPhotoPrint/releases"
 private data class Asset(val name: String, val bytes: Long, val sha: String) {
     init {
-        require(name.matches(Regex("[a-zA-Z0-9_-]+[.](apk|ppp)")))
+        require(name.matches(Regex("[a-zA-Z0-9_-]+[.]apk")))
         require(bytes in 1..150_000_000L && sha.matches(Regex("[a-f0-9]{64}")))
     }
     val mb get() = String.format(Locale.US, "%.2f MB", bytes / 1000000.0)
 }
 
 private fun JSONObject.asset() = Asset(getString("name"), getLong("bytes"), getString("sha256"))
-private data class Release(val code: Long, val version: String, val apk: Asset, val patch: Asset?)
-private enum class Step { OFFER, WORKING, READY, PERMISSION, FAILED, FULL }
+private data class Release(val code: Long, val version: String, val apk: Asset)
+private enum class Step { OFFER, WORKING, READY, PERMISSION, FAILED }
 
 private fun <T> fetch(path: String, read: (java.io.InputStream) -> T): T {
     val connection = URL("$releases/$path").openConnection() as HttpsURLConnection
@@ -63,13 +63,11 @@ private class UpdateModel(app: Application) : AndroidViewModel(app) {
     private val pm = app.packageManager
     private val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
     private val installed = pm.getPackageInfo(app.packageName, flags)
-    private val source = File(app.applicationInfo.sourceDir)
     private val dir = File(app.cacheDir, "updates")
     val target = File(dir, "PoshanPhotoPrint.apk")
     var release by mutableStateOf<Release?>(null)
     var step by mutableStateOf(Step.OFFER)
     var progress by mutableIntStateOf(0)
-    var full by mutableStateOf(false)
     private var lastCheck = -1L
     private var checking = false
     private var downloadJob: Job? = null
@@ -103,13 +101,9 @@ private class UpdateModel(app: Application) : AndroidViewModel(app) {
                     val version = data.getString("version")
                     require(version.matches(Regex("[0-9]+([.][0-9]+){1,3}")))
                     val apk = data.getJSONObject("apk").asset()
-                    val patches = data.optJSONObject("patches")
-                    val delta = if (patches != null && patches.length() > 0)
-                        patches.optJSONObject(source.digest256())?.asset()?.takeIf { it.bytes < apk.bytes } else null
-                    Release(code, version, apk, delta)
+                    Release(code, version, apk)
                 }
                 if (next != null && next.code != dismissed) {
-                    full = next.patch == null
                     step = Step.OFFER
                     release = next
                 }
@@ -134,7 +128,7 @@ private class UpdateModel(app: Application) : AndroidViewModel(app) {
 
     fun download(next: Release) {
         if (step == Step.WORKING) return
-        val asset = if (full) next.apk else next.patch ?: next.apk
+        val asset = next.apk
         step = Step.WORKING
         progress = 0
         downloadJob = viewModelScope.launch {
@@ -142,8 +136,7 @@ private class UpdateModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.IO) {
                     if (target.isFile && runCatching { verify(target, next) }.isSuccess) return@withContext
                     target.delete()
-                    val part = File(dir, "update.part")
-                    val candidate = File(dir, "candidate.apk")
+                    val part = File(dir, "download.apk")
                     try {
                         fetch("download/v" + next.version + "/" + asset.name) { input ->
                             part.outputStream().buffered().use { out ->
@@ -161,20 +154,14 @@ private class UpdateModel(app: Application) : AndroidViewModel(app) {
                                 check(count == asset.bytes)
                             }
                         }
-                        if (asset == next.apk) check(part.renameTo(candidate))
-                        else {
-                            check(part.digest256() == asset.sha)
-                            applyPatch(source, part, candidate, next.apk.bytes)
-                        }
-                        verify(candidate, next)
-                        check(candidate.renameTo(target))
-                    } finally { part.delete(); candidate.delete() }
+                        verify(part, next)
+                        check(part.renameTo(target))
+                    } finally { part.delete() }
                 }
                 step = Step.READY
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
-                step = if (full) Step.FAILED else Step.FULL
-                full = true
+                step = Step.FAILED
             }
         }
     }
@@ -192,7 +179,7 @@ fun UpdatePrompt(hi: Boolean) {
     }
     val next = model.release ?: return
     val step = model.step
-    val size = (if (model.full) next.apk else next.patch ?: next.apk).mb
+    val size = next.apk.mb
     fun label(h: String, e: String) = if (hi) h else e
     val busy = step == Step.WORKING
     val fraction by androidx.compose.animation.core.animateFloatAsState(
@@ -209,11 +196,9 @@ fun UpdatePrompt(hi: Boolean) {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(label("वर्जन ", "Version ") + next.version + " · " + size, fontSize = 17.sp)
                 Text(when (step) {
-                    Step.OFFER -> if (model.full) label("नया ऐप डाउनलोड करें?", "Download the updated app?")
-                        else label("सिर्फ बदला हुआ हिस्सा डाउनलोड होगा।", "Only the changes will be downloaded.")
+                    Step.OFFER -> label("नया ऐप डाउनलोड करें?", "Download the updated app?")
                     Step.WORKING -> if (model.progress == 100) label("अपडेट जाँच रहे हैं…", "Verifying update…")
                         else label("डाउनलोड हो रहा है", "Downloading") + " " + model.progress + "%"
-                    Step.FULL -> label("छोटा अपडेट नहीं लगा। पूरी फ़ाइल डाउनलोड करें?", "Patch failed. Download the full app instead?")
                     Step.READY -> label("अपडेट तैयार है। Android पर इंस्टॉल की पुष्टि करें।", "Ready. Confirm installation in Android.")
                     Step.FAILED -> label("अपडेट नहीं हुआ। इंटरनेट और खाली जगह जाँचें।", "Update failed. Check your connection and free space.")
                     Step.PERMISSION -> label("इस ऐप से अपडेट लगाने की अनुमति दें और वापस आएँ।", "Allow installs from this app, then return here.")

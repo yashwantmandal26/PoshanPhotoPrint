@@ -5,13 +5,13 @@ plugins {
 
 android {
   namespace = "com.poshan.photoprint"
-  compileSdk = 37
+  compileSdk = 36
   defaultConfig {
     applicationId = "com.poshan.photoprint"
     minSdk = 24
-    targetSdk = 37
-    versionCode = 10
-    versionName = "2.5"
+    targetSdk = 36
+    versionCode = 11
+    versionName = "2.5.1"
   }
 
   // Optional smaller offline APKs for direct distribution.
