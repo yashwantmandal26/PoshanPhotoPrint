@@ -2,10 +2,8 @@ package com.poshan.photoprint.ui.screens
 
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -38,10 +36,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -280,8 +276,8 @@ private fun SavedReportCard(
             .fillMaxWidth()
             .clickable { onOpenReport() },
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
         Row(
             modifier = Modifier
@@ -301,7 +297,7 @@ private fun SavedReportCard(
                     AsyncImage(
                         model = File(report.imagePath),
                         contentDescription = null,
-                        contentScale = ContentScale.Crop,
+                        contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
@@ -334,58 +330,27 @@ private fun SavedReportCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                Spacer(modifier = Modifier.height(4.dp))
-
-                // Actions Row
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    // Open / Edit Report in Main Mode
-                    FilledTonalIconButton(
-                        onClick = onOpenReport,
-                        modifier = Modifier.size(48.dp),
-                        colors = IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    ) {
-                        Icon(imageVector = Icons.Default.Edit, contentDescription = if (isHindi) "रिपोर्ट बदलें" else "Edit Report", modifier = Modifier.size(18.dp))
-                    }
-
-                    // WhatsApp Share
-                    FilledTonalIconButton(
-                        onClick = onShareWhatsApp,
-                        modifier = Modifier.size(48.dp),
-                        colors = IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = Color(0xFF25D366).copy(alpha = 0.2f),
-                            contentColor = Color(0xFF1B8A44)
-                        )
-                    ) {
-                        Icon(imageVector = Icons.Default.Share, contentDescription = if (isHindi) "व्हाट्सएप" else "WhatsApp", modifier = Modifier.size(18.dp))
-                    }
-
-                    // Print
-                    FilledTonalIconButton(
-                        onClick = onPrint,
-                        modifier = Modifier.size(48.dp)
-                    ) {
-                        Icon(imageVector = Icons.Default.Print, contentDescription = if (isHindi) "प्रिंट करें" else "Print", modifier = Modifier.size(18.dp))
-                    }
-
-                    // Delete
-                    FilledTonalIconButton(
-                        onClick = onDelete,
-                        modifier = Modifier.size(48.dp),
-                        colors = IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer,
-                            contentColor = MaterialTheme.colorScheme.onErrorContainer
-                        )
-                    ) {
-                        Icon(imageVector = Icons.Default.Delete, contentDescription = if (isHindi) "हटाएँ" else "Delete", modifier = Modifier.size(18.dp))
-                    }
-                }
+            }
+            IconButton(onClick = onDelete) {
+                Icon(Icons.Default.Delete, if (isHindi) "रिपोर्ट हटाएँ" else "Delete report",
+                    tint = MaterialTheme.colorScheme.error)
             }
         }
+        androidx.compose.material3.HorizontalDivider()
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            ReportLink(Modifier.weight(1f), Icons.Default.Edit, if (isHindi) "खोलें" else "Open", onOpenReport)
+            ReportLink(Modifier.weight(1.45f), Icons.Default.Share, PoshanStrings.whatsApp(isHindi), onShareWhatsApp)
+            ReportLink(Modifier.weight(1f), Icons.Default.Print, if (isHindi) "प्रिंट" else "Print", onPrint)
+        }
+    }
+}
+
+@Composable
+private fun ReportLink(modifier: Modifier, icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String, action: () -> Unit) {
+    TextButton(onClick = action, modifier = modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(2.dp)) {
+        Icon(icon, null, Modifier.size(17.dp))
+        Spacer(Modifier.width(4.dp))
+        Text(label, fontSize = 15.sp, textAlign = TextAlign.Center)
     }
 }

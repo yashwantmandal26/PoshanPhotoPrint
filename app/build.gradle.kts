@@ -11,8 +11,8 @@ android {
     applicationId = "com.poshan.photoprint"
     minSdk = 24
     targetSdk = 36
-    versionCode = 6
-    versionName = "2.1"
+    versionCode = 8
+    versionName = "2.3"
   }
 
   // Optional smaller offline APKs for direct distribution.
@@ -25,8 +25,8 @@ android {
         isUniversalApk = true
       }
     }
-    packaging.jniLibs.useLegacyPackaging = true
   }
+  packaging.jniLibs.useLegacyPackaging = true
 
   buildTypes {
     create("compact") {

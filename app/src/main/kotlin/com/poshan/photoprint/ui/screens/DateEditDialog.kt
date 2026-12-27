@@ -3,6 +3,8 @@ package com.poshan.photoprint.ui.screens
 import androidx.compose.material3.DatePicker
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Modifier
 import java.util.Calendar
 import java.util.TimeZone
@@ -14,8 +16,6 @@ import androidx.compose.material3.DatePickerState
 import androidx.compose.runtime.remember
 import java.util.Locale
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.res.stringResource
-import com.poshan.photoprint.R
 import com.poshan.photoprint.core.model.PhotoItem
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -58,7 +58,15 @@ fun DateEditDialog(
             }
         }
     ) {
-        DatePicker(state = datePickerState, title = null, headline = null, showModeToggle = false,
+        DatePicker(state = datePickerState, title = {
+            Text(if (isHindi) "रिपोर्ट की तारीख • असली फोटो नहीं बदलेगी" else "Report date • Original photo stays unchanged",
+                Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+        }, headline = {
+            val display = java.text.SimpleDateFormat("EEEE, d MMM yyyy", if (isHindi) Locale.forLanguageTag("hi-IN") else Locale.ENGLISH)
+            display.timeZone = TimeZone.getTimeZone("UTC")
+            Text(display.format(java.util.Date(datePickerState.selectedDateMillis ?: utc.timeInMillis)),
+                Modifier.padding(horizontal = 20.dp), style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
+        }, showModeToggle = false,
             modifier = Modifier.verticalScroll(rememberScrollState()))
     }
 }

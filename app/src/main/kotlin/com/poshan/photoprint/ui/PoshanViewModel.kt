@@ -86,14 +86,14 @@ class PoshanViewModel : ViewModel() {
         _uiState.update { it.copy(isDarkTheme = next) }
     }
 
-    fun configure(context: Context, options: ReportOptions, quality: ExportQuality) {
+    fun configure(context: Context, options: ReportOptions, quality: ExportQuality, preset: LayoutPreset) {
         if (_uiState.value.isLoading) return
-        if (_uiState.value.options == options && _uiState.value.exportQuality == quality) return
+        if (_uiState.value.options == options && _uiState.value.exportQuality == quality && _uiState.value.layoutPreset == preset) return
         _uiState.update {
             val photos = if (it.options.sortOrder != options.sortOrder)
                 ChronologicalSorter.sort(it.photos, options.sortOrder) else it.photos
-            it.copy(options = options, exportQuality = quality, photos = photos,
-                a4Plan = A4LayoutCalculator.computeLayout(photos.map { p -> p.aspectRatio }, preset = it.layoutPreset))
+            it.copy(options = options, exportQuality = quality, photos = photos, layoutPreset = preset,
+                a4Plan = A4LayoutCalculator.computeLayout(photos.map { p -> p.aspectRatio }, preset = preset))
         }
         generateA4Files(context)
     }
@@ -190,9 +190,10 @@ class PoshanViewModel : ViewModel() {
             if (fresh) newSession()
             val options = if (fresh) ReportOptions() else state.options
             val photos = ChronologicalSorter.sort(items, options.sortOrder)
-            _uiState.update { it.copy(photos = photos, options = options, exportQuality = if (fresh) ExportQuality.COMPRESSED else it.exportQuality, isLoading = false, replacingIndex = null,
+            val preset = if (fresh) LayoutPreset.JUSTIFIED else state.layoutPreset
+            _uiState.update { it.copy(photos = photos, layoutPreset = preset, options = options, exportQuality = if (fresh) ExportQuality.COMPRESSED else it.exportQuality, isLoading = false, replacingIndex = null,
                 snackbarMessage = message, a4Plan = A4LayoutCalculator.computeLayout(
-                    photos.map { p -> p.aspectRatio }, preset = it.layoutPreset)) }
+                    photos.map { p -> p.aspectRatio }, preset = preset)) }
             generateA4Files(app)
         }
     }

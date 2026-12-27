@@ -1,6 +1,7 @@
 package com.poshan.photoprint
 
 import android.net.Uri
+import androidx.compose.ui.graphics.graphicsLayer
 import com.poshan.photoprint.ui.screens.LanguageChoice
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
@@ -58,7 +59,12 @@ fun MainNavigation(
     }
 
     val screen = currentScreen
-    run {
+    val entry = androidx.compose.runtime.remember(screen) { androidx.compose.animation.core.Animatable(0f) }
+    LaunchedEffect(screen) { entry.animateTo(1f, androidx.compose.animation.core.tween(190)) }
+    androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.graphicsLayer {
+        alpha = .55f + .45f * entry.value
+        translationY = (1f - entry.value) * 10f * density
+    }) {
         when (screen) {
             PoshanScreen.HOME -> {
                 HomeScreen(
@@ -92,7 +98,7 @@ fun MainNavigation(
                 A4PreviewScreen(
                     uiState = uiState,
                     onBack = { currentScreen = PoshanScreen.HOME },
-                    onConfigure = { options, quality -> viewModel.configure(context, options, quality) },
+                    onConfigure = { options, quality, preset -> viewModel.configure(context, options, quality, preset) },
                     onUndo = { viewModel.history(context, false) },
                     onRedo = { viewModel.history(context, true) },
                     onResetSort = { viewModel.resetToDefaultSort(context) },
@@ -102,7 +108,6 @@ fun MainNavigation(
                     onAddPhotos = { uris -> viewModel.addPhotosToCurrentReport(context, uris) },
                     onStartCrop = { photo -> viewModel.startCroppingPhoto(photo) },
                     onRetry = { viewModel.generateA4Files(context) },
-                    onSelectLayoutPreset = { preset -> viewModel.setLayoutPreset(preset, context) },
                     onStartEditDate = { photo -> viewModel.startEditingDate(photo) },
                     onClearSnackbar = { viewModel.clearSnackbar() }
                 )

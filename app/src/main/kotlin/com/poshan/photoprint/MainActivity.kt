@@ -50,6 +50,9 @@ class MainActivity : ComponentActivity() {
                     Box(Modifier.fillMaxSize().safeDrawingPadding().clipToBounds()) {
                         MainNavigation(sharedUris = sharedUrisState.value, viewModel = viewModel,
                             onConsumed = { sharedUrisState.value = emptyList() })
+                        if (uiState.languageChosen && !uiState.isLoading && !uiState.isExporting) {
+                            UpdatePrompt(uiState.isHindi)
+                        }
                     }
                 }
             }

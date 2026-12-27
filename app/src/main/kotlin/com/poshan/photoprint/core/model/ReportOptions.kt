@@ -3,9 +3,9 @@ package com.poshan.photoprint.core.model
 import org.json.JSONObject
 
 enum class PhotoSortOrder(val labelEn: String, val labelHi: String) {
-    ASCENDING("Ascending", "पुराने से नए"),
-    DESCENDING("Descending", "नए से पुराने"),
-    NONE("None", "बिना छँटाई")
+    ASCENDING("Oldest first", "पुराने से नए"),
+    DESCENDING("Newest first", "नए से पुराने"),
+    NONE("Manual", "अपना क्रम")
 }
 
 data class ReportOptions(
